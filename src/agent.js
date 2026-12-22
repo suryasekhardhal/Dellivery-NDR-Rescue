@@ -1,12 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { TMS } from './tms.js';
+import { TMS, idempotencyKey } from './tms.js';
 import { is, language, when, address } from './nlu.js';
 import { say } from './text.js';
+import {
+  appendTimelineEvent, loadConversations, loadOptOutHashes, saveConversation,
+  saveIdempotencyKey, saveOptOutHash, updateIdempotencyStatus
+} from './store.js';
 
 export const conversations = new Map();
-const optedOut = new Set(); // hashed phone numbers
+const optedOut = new Set(loadOptOutHashes());
 const hash = s => createHash('sha256').update(String(s)).digest('hex');
-const log = (c, type, data) => c.timeline.push({ at: new Date().toISOString(), type, ...data });
+const persist = c => {
+  const { tms, timer, queue, timeline, ...data } = c;
+  saveConversation(c.id, c.ndr.ndr_id, data);
+};
+const log = (c, type, data) => {
+  const event = { at: new Date().toISOString(), type, ...data };
+  c.timeline.push(event);
+  appendTimelineEvent(c.id, event);
+};
 
 function send(c, ...texts) {
   texts.forEach(text => c.messages.push({ from: 'agent', text }));
@@ -16,28 +28,47 @@ function arm(c, reminded = false) {
   clearTimeout(c.timer);
   if (c.state !== 'open') return;
   c.timer = setTimeout(() => {
-    if (reminded) { c.state = 'handoff'; return log(c, 'handoff', { why: 'no reply' }); }
+    if (reminded) {
+      c.state = 'handoff';
+      log(c, 'handoff', { why: 'no reply' });
+      persist(c);
+      return;
+    }
     send(c, say(c.lang, 'reminder')); log(c, 'reminder'); arm(c, true);
+    persist(c);
   }, +process.env.REMINDER_MS || 30 * 60_000).unref();
 }
 export async function start(awb, key) {
   const tms = new TMS(key), ndr = await tms.ndr(awb);
   if (!ndr) throw Object.assign(new Error('NDR not found'), { status: 404 });
   const lang = ['hi', 'ta'].includes(ndr.customer.preferred_language) ? ndr.customer.preferred_language : 'en';
-  const c = { id: randomUUID(), tms, ndr, lang, state: 'open', draft: {}, misses: 0, messages: [], timeline: [] };
+  const c = {
+    id: randomUUID(), tms, tmsKey: key, ndr, lang, state: 'open',
+    draft: {}, misses: 0, messages: [], timeline: []
+  };
   conversations.set(c.id, c);
-  if (optedOut.has(hash(ndr.customer.phone))) { c.state = 'optout'; return { conversation_id: c.id, messages: [] }; }
+  persist(c);
+  if (optedOut.has(hash(ndr.customer.phone))) {
+    c.state = 'optout';
+    persist(c);
+    return { conversation_id: c.id, messages: [] };
+  }
   log(c, 'started', { reason: ndr.reason_code });
   const messages = send(c, `${say(lang, 'hi', { brand: ndr.brand })} ${say(lang, ndr.reason_code)}`);
+  persist(c);
   arm(c);
   return { conversation_id: c.id, messages };
 }
 async function commit(c, action, body, state = 'done') {
+  const key = idempotencyKey(c.ndr, action, body);
+  saveIdempotencyKey(key, c.ndr.ndr_id, action, body);
   try {
     await c.tms.write(c.ndr, action, body);
+    updateIdempotencyStatus(key, 'succeeded');
     c.state = state; log(c, 'write', { action });
     return say(c.lang, state === 'optout' ? 'optout' : 'done');
   } catch (e) {
+    updateIdempotencyStatus(key, 'failed');
     c.state = 'handoff'; log(c, 'write_failed', { action, error: e.message });
     return say(c.lang, 'team');
   }
@@ -69,7 +100,9 @@ async function addressReply(c) {
 }
 async function decide(c, text) {
   if (is('optout', text)) {
-    optedOut.add(hash(c.ndr.customer.phone));
+    const phoneHash = hash(c.ndr.customer.phone);
+    optedOut.add(phoneHash);
+    saveOptOutHash(phoneHash);
     return commit(c, 'opt-out', {}, 'optout');
   }
   if (c.state !== 'open') return say(c.lang, 'team');
@@ -104,7 +137,15 @@ export function receive(c, text) {
     const reply = await decide(c, text);
     log(c, 'turn', { state: c.state, proposed: c.pending?.action });
     arm(c);
-    return send(c, reply);
+    const messages = send(c, reply);
+    persist(c);
+    return messages;
   };
   return (c.queue = (c.queue || Promise.resolve()).catch(() => {}).then(run));
+}
+
+for (const record of loadConversations()) {
+  const c = { ...record.data, tms: new TMS(record.data.tmsKey), timeline: record.timeline };
+  conversations.set(c.id, c);
+  if (c.state === 'open') arm(c);
 }

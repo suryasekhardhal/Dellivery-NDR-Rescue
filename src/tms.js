@@ -39,7 +39,7 @@ export class TMS {
     throw last;
   }
   write(ndr, action, body) {
-    const idem = createHash('sha256').update(JSON.stringify([ndr.awb, ndr.ndr_id, action, body])).digest('hex');
+    const idem = idempotencyKey(ndr, action, body);
     return this.request('POST', `/v1/shipments/${ndr.awb}/${action}`, body, idem);
   }
   async ndr(awb) {
@@ -54,4 +54,10 @@ export class TMS {
       page = r.next_page;
     }
   }
+}
+
+export function idempotencyKey(ndr, action, body) {
+  return createHash('sha256')
+    .update(JSON.stringify([ndr.awb, ndr.ndr_id, action, body]))
+    .digest('hex');
 }
