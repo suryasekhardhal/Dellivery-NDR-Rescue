@@ -1,5 +1,6 @@
 import { startNdr } from './agent.js';
 import { TMS } from './tms.js';
+import { logError } from './safety.js';
 
 export function startPolling(key) {
   let running = false;
@@ -11,11 +12,11 @@ export function startPolling(key) {
         try {
           startNdr(ndr, key);
         } catch (e) {
-          console.error('Unable to start NDR conversation:', e.message);
+          logError('Unable to start NDR conversation', e);
         }
       }
     } catch (e) {
-      console.error('NDR polling failed:', e.message);
+      logError('NDR polling failed', e);
     } finally {
       running = false;
     }

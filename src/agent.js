@@ -6,6 +6,7 @@ import {
   appendTimelineEvent, loadConversations, loadOptOutHashes, saveConversation,
   findConversationIdByNdrId, saveIdempotencyKey, saveOptOutHash, updateIdempotencyStatus
 } from './store.js';
+import { safeErrorSummary, sanitizeLogData } from './safety.js';
 
 export const conversations = new Map();
 const optedOut = new Set(loadOptOutHashes());
@@ -14,8 +15,12 @@ const persist = c => {
   const { tms, timer, queue, timeline, ...data } = c;
   saveConversation(c.id, c.ndr.ndr_id, data);
 };
-const log = (c, type, data) => {
-  const event = { at: new Date().toISOString(), type, ...data };
+const log = (c, type, data = {}) => {
+  const event = {
+    at: new Date().toISOString(),
+    type,
+    ...sanitizeLogData(data)
+  };
   c.timeline.push(event);
   appendTimelineEvent(c.id, event);
 };
@@ -84,7 +89,7 @@ async function commit(c, action, body, state = 'done') {
     return say(c.lang, state === 'optout' ? 'optout' : 'done');
   } catch (e) {
     updateIdempotencyStatus(key, 'failed');
-    c.state = 'handoff'; log(c, 'write_failed', { action, error: e.message });
+    c.state = 'handoff'; log(c, 'write_failed', { action, error: safeErrorSummary(e) });
     return say(c.lang, 'team');
   }
 }

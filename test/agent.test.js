@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { say } from '../src/text.js';
+import { maskSensitiveText, sanitizeLogData } from '../src/safety.js';
 
 let agent;
 let db;
@@ -145,4 +146,32 @@ test('switches replies to the detected customer language', async () => {
   const reply = await agent.receive(conversation, 'வணக்கம்');
   assert.equal(conversation.lang, 'ta');
   assert.equal(reply[0].text, say('ta', 'CUSTOMER_NOT_REACHABLE'));
+});
+
+test('redacts phone, pincode, address and free-text values from log metadata', () => {
+  const safe = sanitizeLogData({
+    phone: 9876543210,
+    pincode: 560001,
+    address: 'Flat 302, Green Park',
+    text: 'Customer message with private details',
+    action: 'reattempt'
+  });
+  assert.equal(safe.phone, '[REDACTED]');
+  assert.equal(safe.pincode, '[REDACTED]');
+  assert.equal(safe.address, '[REDACTED]');
+  assert.equal(safe.text, '[REDACTED]');
+  assert.equal(safe.action, 'reattempt');
+  assert.equal(maskSensitiveText('Call +91 9876543210, pin 560001'), 'Call [PHONE], pin [PINCODE]');
+});
+
+test('does not store raw customer text in timeline events', async () => {
+  const { conversation_id } = agent.startNdr(createNdr({ reason_code: 'ADDRESS_ISSUE' }), 'test-key');
+  const conversation = agent.conversations.get(conversation_id);
+  const customerText = 'My phone 9876543210, Flat 12, pin 12345';
+  await agent.receive(conversation, customerText);
+  const timeline = JSON.stringify(conversation.timeline);
+  assert.equal(timeline.includes(customerText), false);
+  assert.equal(timeline.includes('9876543210'), false);
+  assert.equal(timeline.includes('12345'), false);
+  assert.equal(timeline.includes('Flat 12'), false);
 });

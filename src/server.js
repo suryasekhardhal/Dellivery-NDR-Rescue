@@ -1,11 +1,12 @@
 import express from 'express';
 import { conversations, start, startNdr, receive, takeOver, humanReply } from './agent.js';
 import { startPolling } from './intake.js';
+import { logError } from './safety.js';
 const app = express();
 app.use(express.json());
 app.use(express.static('public'));
 const wrap = fn => (req, res) => fn(req, res).catch(e => {
-  console.error(e.message);
+  logError('request failed', e);
   res.status(e.status === 404 ? 404 : 502).json({ error: 'request failed' });
 });
 const getConversation = id => conversations.get(id);
@@ -113,4 +114,12 @@ app.post('/webhook', wrap(async (req, res) => {
   res.status(202).json(await startNdr(ndr, process.env.TMS_API_KEY));
 }));
 if (process.env.TMS_API_KEY) startPolling(process.env.TMS_API_KEY);
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  logError('request failed', error);
+  const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 500
+    ? error.status
+    : 500;
+  res.status(status).json({ error: 'request failed' });
+});
 app.listen(process.env.PORT || 3000, () => console.log('listening'));

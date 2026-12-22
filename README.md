@@ -8,3 +8,4 @@ The ops API is under `/api/ops`; `rescued_percent` is resolved conversations div
 Static pages: `/` is the chat demo (requires `EVAL_HOOKS=1`), and `/ops.html` is the live operations console.
 Run `npm run eval -- /path/to/sample_conversations.jsonl` for the 300-record local TMS evaluation.
 Run `npm test` for the agent safety and idempotency tests.
+Agent replies use fixed templates in `src/text.js`; no customer text is sent to an LLM or written to timeline logs.
