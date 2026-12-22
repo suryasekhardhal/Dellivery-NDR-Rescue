@@ -95,11 +95,15 @@ function propose(c, action, body, summary) {
 function slotReply(c) {
   const { day, slot } = c.draft;
   if (day === undefined || !slot) return say(c.lang, 'FUTURE_DELIVERY_REQUESTED');
-  const d = new Date(Date.now() + 5.5 * 3600_000); // IST
-  d.setUTCDate(d.getUTCDate() + day);
-  if (d.getUTCDay() === 0) { c.draft = { slot }; c.pending = null; return say(c.lang, 'date'); }
-  const date = d.toISOString().slice(0, 10);
+  const date = deliveryDate(day);
+  if (!date) { c.draft = { slot }; c.pending = null; return say(c.lang, 'date'); }
   return propose(c, 'reattempt', { date, slot, note: 'Confirmed by customer on chat' }, `${date} ${slot}`);
+}
+export function deliveryDate(day, now = Date.now()) {
+  const d = new Date(now + 5.5 * 3600_000); // IST
+  d.setUTCDate(d.getUTCDate() + day);
+  if (d.getUTCDay() === 0) return null;
+  return d.toISOString().slice(0, 10);
 }
 async function addressReply(c) {
   const { line1, landmark, pincode } = c.draft;
