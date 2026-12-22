@@ -1,11 +1,93 @@
 import express from 'express';
-import { conversations, start, startNdr, receive } from './agent.js';
+import { conversations, start, startNdr, receive, takeOver, humanReply } from './agent.js';
 import { startPolling } from './intake.js';
 const app = express();
 app.use(express.json());
 const wrap = fn => (req, res) => fn(req, res).catch(e => {
   console.error(e.message);
   res.status(e.status === 404 ? 404 : 502).json({ error: 'request failed' });
+});
+const getConversation = id => conversations.get(id);
+const conversationSummary = c => ({
+  id: c.id,
+  awb: c.ndr.awb,
+  ndr_id: c.ndr.ndr_id,
+  reason: c.ndr.reason_code,
+  language: c.lang,
+  status: c.state,
+  updated_at: c.timeline.at(-1)?.at || null
+});
+const resolutionTime = c => {
+  const started = c.timeline.find(event => event.type === 'started')?.at;
+  const resolved = c.timeline.find(event =>
+    event.type === 'turn' && ['done', 'closed', 'optout'].includes(event.state)
+  )?.at;
+  if (!started || !resolved) return null;
+  return Math.max(0, new Date(resolved) - new Date(started));
+};
+
+app.get('/api/ops/conversations', (req, res) => {
+  const { status, reason, language } = req.query;
+  const items = [...conversations.values()]
+    .filter(c => !status || c.state === status)
+    .filter(c => !reason || c.ndr.reason_code === reason)
+    .filter(c => !language || c.lang === language)
+    .map(conversationSummary)
+    .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+  res.json({ conversations: items });
+});
+app.get('/api/ops/conversations/:id', (req, res) => {
+  const c = getConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'unknown conversation' });
+  res.json({
+    ...conversationSummary(c),
+    messages: c.messages,
+    timeline: c.timeline
+  });
+});
+app.get('/api/ops/shipments/:awb/timeline', (req, res) => {
+  const items = [...conversations.values()]
+    .filter(c => c.ndr.awb === req.params.awb)
+    .flatMap(c => c.timeline.map(event => ({ conversation_id: c.id, ...event })))
+    .sort((a, b) => a.at.localeCompare(b.at));
+  res.json({ timeline: items });
+});
+app.post('/api/ops/conversations/:id/takeover', (req, res) => {
+  const c = getConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'unknown conversation' });
+  takeOver(c);
+  res.json({ conversation: conversationSummary(c) });
+});
+app.post('/api/ops/conversations/:id/replies', (req, res) => {
+  const c = getConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'unknown conversation' });
+  if (typeof req.body?.text !== 'string' || !req.body.text.trim()) {
+    return res.status(400).json({ error: 'text required' });
+  }
+  if (c.state !== 'human') {
+    return res.status(409).json({ error: 'conversation is not assigned to a human' });
+  }
+  const message = humanReply(c, req.body.text.trim());
+  res.json({ message });
+});
+app.get('/api/ops/metrics', (req, res) => {
+  const all = [...conversations.values()];
+  const contactedConversations = all.filter(c =>
+    c.timeline.some(event => event.type === 'started')
+  );
+  const contacted = contactedConversations.length;
+  const resolved = contactedConversations.filter(c =>
+    ['done', 'closed', 'optout'].includes(c.state)
+  ).length;
+  const times = contactedConversations.map(resolutionTime).filter(time => time !== null);
+  res.json({
+    contacted,
+    resolved,
+    rescued_percent: contacted ? Math.round((resolved / contacted) * 10000) / 100 : 0,
+    average_time_to_resolve_ms: times.length
+      ? Math.round(times.reduce((sum, time) => sum + time, 0) / times.length)
+      : null
+  });
 });
 if (process.env.EVAL_HOOKS === '1') {
   app.post('/api/eval/conversations', wrap(async (req, res) => {

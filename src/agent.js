@@ -148,7 +148,11 @@ export function receive(c, text) {
     clearTimeout(c.timer);
     c.messages.push({ from: 'customer', text });
     c.lang = language(text, c.lang);
-    if (c.state === 'human') return [];
+    if (c.state === 'human') {
+      log(c, 'customer_message');
+      persist(c);
+      return [];
+    }
     const reply = await decide(c, text);
     log(c, 'turn', { state: c.state, proposed: c.pending?.action });
     arm(c);
@@ -157,6 +161,24 @@ export function receive(c, text) {
     return messages;
   };
   return (c.queue = (c.queue || Promise.resolve()).catch(() => {}).then(run));
+}
+
+export function takeOver(c) {
+  clearTimeout(c.timer);
+  c.state = 'human';
+  log(c, 'takeover');
+  persist(c);
+}
+
+export function humanReply(c, text) {
+  if (c.state !== 'human') {
+    throw Object.assign(new Error('Conversation is not assigned to a human'), { status: 409 });
+  }
+  const message = { from: 'human', text };
+  c.messages.push(message);
+  log(c, 'human_reply');
+  persist(c);
+  return message;
 }
 
 for (const record of loadConversations()) {
