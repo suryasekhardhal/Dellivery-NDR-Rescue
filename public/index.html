@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dellivery chat</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/chat.js" defer></script>
+</head>
+<body class="chat-page">
+  <main class="phone-shell">
+    <header class="chat-header">
+      <a class="brand-mark" href="/" aria-label="Dellivery home">D</a>
+      <div>
+        <strong>Dellivery support</strong>
+        <span>Delivery rescue assistant</span>
+      </div>
+      <a class="quiet-link" href="/ops.html">Ops</a>
+    </header>
+    <section class="setup-card" id="setup">
+      <p class="eyebrow">CUSTOMER CHAT PREVIEW</p>
+      <h1>Let's get your delivery back on track.</h1>
+      <p>Start a demo conversation with a shipment AWB and your TMS API key.</p>
+      <form id="start-form" class="stack-form">
+        <label>Shipment AWB<input name="awb" required autocomplete="off"></label>
+        <label>TMS API key<input name="key" type="password" required autocomplete="off"></label>
+        <button type="submit">Start conversation</button>
+      </form>
+      <p class="notice" id="chat-error" role="status"></p>
+      <p class="fine-print">Demo endpoint requires the server to run with EVAL_HOOKS=1.</p>
+    </section>
+    <section class="chat-panel hidden" id="chat-panel" aria-live="polite">
+      <div class="chat-context" id="chat-context"></div>
+      <div class="message-list" id="messages"></div>
+      <form id="message-form" class="message-form">
+        <label class="sr-only" for="message-input">Your message</label>
+        <input id="message-input" name="text" placeholder="Type a message" required autocomplete="off">
+        <button type="submit" aria-label="Send message">Send</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

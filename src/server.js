@@ -3,6 +3,7 @@ import { conversations, start, startNdr, receive, takeOver, humanReply } from '.
 import { startPolling } from './intake.js';
 const app = express();
 app.use(express.json());
+app.use(express.static('public'));
 const wrap = fn => (req, res) => fn(req, res).catch(e => {
   console.error(e.message);
   res.status(e.status === 404 ? 404 : 502).json({ error: 'request failed' });

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dellivery ops console</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/ops.js" defer></script>
+</head>
+<body class="ops-page">
+  <header class="ops-topbar">
+    <a class="brand-lockup" href="/"><span class="brand-mark">D</span><strong>Dellivery</strong></a>
+    <div class="topbar-right"><span class="live-dot"></span> Live operations <a href="/">Chat preview</a></div>
+  </header>
+  <main class="ops-main">
+    <section class="page-heading">
+      <div><p class="eyebrow">DELIVERY OPERATIONS</p><h1>Rescue desk</h1></div>
+      <span class="refresh-label">Refreshes every 5 seconds</span>
+    </section>
+    <section class="metrics" aria-label="Operations metrics">
+      <article><span>Contacted</span><strong id="metric-contacted">--</strong></article>
+      <article><span>Resolved</span><strong id="metric-resolved">--</strong></article>
+      <article><span>Rescued</span><strong id="metric-rescued">--%</strong></article>
+      <article><span>Avg. time to resolve</span><strong id="metric-time">--</strong></article>
+    </section>
+    <section class="workbench">
+      <aside class="inbox">
+        <div class="inbox-heading"><h2>Conversations</h2><span id="conversation-count">0</span></div>
+        <div class="filters">
+          <label>Status<select id="filter-status"><option value="">All statuses</option><option>open</option><option>human</option><option>done</option><option>handoff</option><option>optout</option><option>closed</option></select></label>
+          <label>Reason<select id="filter-reason"><option value="">All reasons</option><option>CUSTOMER_NOT_REACHABLE</option><option>ADDRESS_ISSUE</option><option>FUTURE_DELIVERY_REQUESTED</option><option>CUSTOMER_REFUSED</option><option>COD_NOT_READY</option></select></label>
+          <label>Language<select id="filter-language"><option value="">All languages</option><option>en</option><option>hi</option><option>ta</option><option>hinglish</option></select></label>
+        </div>
+        <div class="conversation-list" id="conversation-list"></div>
+      </aside>
+      <section class="conversation-view" id="conversation-view">
+        <div class="empty-state"><span class="empty-icon">↗</span><h2>Select a conversation</h2><p>Choose an item from the inbox to review its chat and timeline.</p></div>
+      </section>
+    </section>
+    <p class="error-banner" id="ops-error" role="status"></p>
+  </main>
+</body>
+</html>
