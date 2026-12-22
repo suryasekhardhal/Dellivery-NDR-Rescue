@@ -1,5 +1,6 @@
 # Dellivery NDR rescue (core)
     npm install
     EVAL_HOOKS=1 npm start
-Env: PORT, TMS_URL, REMINDER_MS, DB_PATH (defaults to `data/rescue.sqlite`).
+Env: PORT, TMS_URL, TMS_API_KEY, REMINDER_MS, DB_PATH (defaults to `data/rescue.sqlite`).
 Conversations, timeline events, hashed opt-outs and TMS idempotency keys are stored in SQLite.
+With `TMS_API_KEY` set, open NDRs are polled every 60 seconds; `POST /webhook` accepts `ndr.created` events.

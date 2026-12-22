@@ -1,23 +1,40 @@
 import { createHash } from 'node:crypto';
 const BASE = process.env.TMS_URL || 'https://d2fx6o52qv8n2b.cloudfront.net';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const windows = new Map(); // api key -> recent request times
+const windows = new Map();
 
-async function throttle(key) {
-  const w = windows.get(key) || windows.set(key, []).get(key);
-  for (;;) {
-    while (w.length && Date.now() - w[0] > 60_000) w.shift();
-    if (w.length < 30) return w.push(Date.now());
-    await sleep(60_050 - (Date.now() - w[0]));
+function throttle(key, priority = 0) {
+  const state = windows.get(key) || {
+    times: [], waiters: [], sequence: 0, timer: null
+  };
+  windows.set(key, state);
+  return new Promise(resolve => {
+    state.waiters.push({ resolve, priority, sequence: state.sequence++ });
+    state.waiters.sort((a, b) => b.priority - a.priority || a.sequence - b.sequence);
+    drain(key, state);
+  });
+}
+
+function drain(key, state) {
+  while (state.times.length && Date.now() - state.times[0] > 60_000) state.times.shift();
+  while (state.waiters.length && state.times.length < 30) {
+    state.times.push(Date.now());
+    state.waiters.shift().resolve();
+  }
+  if (state.waiters.length && !state.timer) {
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      drain(key, state);
+    }, Math.max(1, 60_001 - (Date.now() - state.times[0])));
   }
 }
 
 export class TMS {
   constructor(key) { this.key = key; }
-  async request(method, path, body, idem) {
+  async request(method, path, body, idem, priority = 'normal') {
     let last;
     for (let i = 0; i < 6; i++) {
-      await throttle(this.key);
+      await throttle(this.key, priority === 'high' ? 1 : 0);
       try {
         const res = await fetch(BASE + path, {
           method,
@@ -40,7 +57,7 @@ export class TMS {
   }
   write(ndr, action, body) {
     const idem = idempotencyKey(ndr, action, body);
-    return this.request('POST', `/v1/shipments/${ndr.awb}/${action}`, body, idem);
+    return this.request('POST', `/v1/shipments/${ndr.awb}/${action}`, body, idem, 'high');
   }
   async ndr(awb) {
     const r = await this.request('GET', `/v1/ndr?awb=${encodeURIComponent(awb)}`);

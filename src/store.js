@@ -38,6 +38,8 @@ db.exec(`
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS conversations_ndr_id
+    ON conversations(ndr_id);
 `);
 
 const insertConversation = db.prepare(`
@@ -95,6 +97,10 @@ export function loadConversations() {
     data: JSON.parse(row.data_json),
     timeline: timelineByConversation.get(row.id) || []
   }));
+}
+
+export function findConversationIdByNdrId(ndrId) {
+  return db.prepare('SELECT id FROM conversations WHERE ndr_id = ?').pluck().get(String(ndrId));
 }
 
 export function loadOptOutHashes() {

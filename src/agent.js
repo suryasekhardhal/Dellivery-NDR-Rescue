@@ -4,7 +4,7 @@ import { is, language, when, address } from './nlu.js';
 import { say } from './text.js';
 import {
   appendTimelineEvent, loadConversations, loadOptOutHashes, saveConversation,
-  saveIdempotencyKey, saveOptOutHash, updateIdempotencyStatus
+  findConversationIdByNdrId, saveIdempotencyKey, saveOptOutHash, updateIdempotencyStatus
 } from './store.js';
 
 export const conversations = new Map();
@@ -39,15 +39,30 @@ function arm(c, reminded = false) {
   }, +process.env.REMINDER_MS || 30 * 60_000).unref();
 }
 export async function start(awb, key) {
-  const tms = new TMS(key), ndr = await tms.ndr(awb);
+  const ndr = await new TMS(key).ndr(awb);
   if (!ndr) throw Object.assign(new Error('NDR not found'), { status: 404 });
+  return startNdr(ndr, key);
+}
+export function startNdr(ndr, key) {
+  if (!ndr?.ndr_id || !ndr?.awb || !ndr?.customer) {
+    throw Object.assign(new Error('Invalid NDR'), { status: 400 });
+  }
+  const existingId = findConversationIdByNdrId(ndr.ndr_id);
+  if (existingId) return { conversation_id: existingId, messages: [] };
+  const tms = new TMS(key);
   const lang = ['hi', 'ta'].includes(ndr.customer.preferred_language) ? ndr.customer.preferred_language : 'en';
   const c = {
     id: randomUUID(), tms, tmsKey: key, ndr, lang, state: 'open',
     draft: {}, misses: 0, messages: [], timeline: []
   };
+  try {
+    persist(c);
+  } catch (e) {
+    const duplicateId = findConversationIdByNdrId(ndr.ndr_id);
+    if (duplicateId) return { conversation_id: duplicateId, messages: [] };
+    throw e;
+  }
   conversations.set(c.id, c);
-  persist(c);
   if (optedOut.has(hash(ndr.customer.phone))) {
     c.state = 'optout';
     persist(c);

@@ -1,5 +1,6 @@
 import express from 'express';
-import { conversations, start, receive } from './agent.js';
+import { conversations, start, startNdr, receive } from './agent.js';
+import { startPolling } from './intake.js';
 const app = express();
 app.use(express.json());
 const wrap = fn => (req, res) => fn(req, res).catch(e => {
@@ -19,4 +20,14 @@ if (process.env.EVAL_HOOKS === '1') {
     res.json({ messages: await receive(c, req.body.text) });
   }));
 }
+app.post('/webhook', wrap(async (req, res) => {
+  const event = req.body?.event || req.body?.type;
+  if (event !== 'ndr.created') return res.status(202).json({ ignored: true });
+  if (!process.env.TMS_API_KEY) {
+    return res.status(503).json({ error: 'TMS_API_KEY is required for webhook intake' });
+  }
+  const ndr = req.body?.ndr || req.body?.data?.ndr || req.body?.data || req.body;
+  res.status(202).json(await startNdr(ndr, process.env.TMS_API_KEY));
+}));
+if (process.env.TMS_API_KEY) startPolling(process.env.TMS_API_KEY);
 app.listen(process.env.PORT || 3000, () => console.log('listening'));
