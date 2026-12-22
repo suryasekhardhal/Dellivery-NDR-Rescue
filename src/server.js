@@ -1,10 +1,12 @@
 import express from 'express';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import { conversations, start, startNdr, receive, takeOver, humanReply } from './agent.js';
 import { startPolling } from './intake.js';
 import { logError } from './safety.js';
 const app = express();
 app.use(express.json());
-app.use(express.static('public'));
+app.use(express.static(resolve(fileURLToPath(new URL('..', import.meta.url)), 'dist')));
 const wrap = fn => (req, res) => fn(req, res).catch(e => {
   logError('request failed', e);
   res.status(e.status === 404 ? 404 : 502).json({ error: 'request failed' });
