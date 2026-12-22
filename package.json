@@ -1,0 +1,1 @@
+{"name":"dellivery-ndr","type":"module","engines":{"node":">=18"},"scripts":{"start":"node src/server.js"},"dependencies":{"express":"^4.21.0"}}
