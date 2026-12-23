@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 const BASE = process.env.TMS_URL || 'https://d2fx6o52qv8n2b.cloudfront.net';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const windows = new Map();
@@ -58,6 +58,14 @@ export class TMS {
   write(ndr, action, body) {
     const idem = idempotencyKey(ndr, action, body);
     return this.request('POST', `/v1/shipments/${ndr.awb}/${action}`, body, idem, 'high');
+  }
+  createSandboxNdr(reason_code, language) {
+    return this.request(
+      'POST',
+      '/v1/sandbox/ndr',
+      { reason_code, language },
+      randomUUID()
+    );
   }
   async ndr(awb) {
     const r = await this.request('GET', `/v1/ndr?awb=${encodeURIComponent(awb)}`);

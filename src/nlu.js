@@ -1,4 +1,64 @@
 // Rule-based and fully local, so no customer text leaves the server.
+const normalizeToken = token => token.toLowerCase()
+  .normalize('NFC')
+  .replace(/(.)\1+/gu, '$1');
+const tokens = text => (text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []).map(normalizeToken);
+function withinEditDistance(left, right, limit) {
+  if (Math.abs(left.length - right.length) > limit) return false;
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i++) {
+    const current = [i];
+    let minimum = i;
+    for (let j = 1; j <= right.length; j++) {
+      current[j] = Math.min(
+        current[j - 1] + 1,
+        previous[j] + 1,
+        previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1)
+      );
+      minimum = Math.min(minimum, current[j]);
+    }
+    if (minimum > limit) return false;
+    previous = current;
+  }
+  return previous[right.length] <= limit;
+}
+function matchesWord(token, aliases) {
+  return aliases.some(alias => {
+    const candidate = normalizeToken(alias);
+    if (token === candidate) return true;
+    const length = Math.max(token.length, candidate.length);
+    const limit = length >= 7 ? 2 : length >= 4 ? 1 : 0;
+    return withinEditDistance(token, candidate, limit);
+  });
+}
+function hasWord(textTokens, aliases) {
+  return textTokens.some(token => matchesWord(token, aliases));
+}
+
+const YES_WORDS = ['yes', 'yeah', 'yep', 'ok', 'okay', 'correct', 'sahi', 'haan', 'han', 'ha', 'haa', 'haanji', 'हाँ', 'हां', 'सही', 'ஆம்', 'சரி'];
+const NO_WORDS = ['no', 'nahi', 'nahin', 'nai', 'na', 'नहीं', 'गलत', 'இல்லை', 'தவறு'];
+const STOP_WORDS = ['stop', 'unsubscribe'];
+const HINGLISH_MARKERS = [
+  ['hai', 'hain'], ['hoon', 'hun'], ['nahi', 'nahin', 'nai'], ['tha', 'thi', 'the'],
+  ['karo'], ['lunga'], ['jao'], ['bhej'], ['kal', 'kl'], ['parso', 'parson', 'parsu'],
+  ['haan', 'han', 'ha', 'haa', 'haanji'], ['tum'], ['kya'], ['aaj'], ['chahiye'],
+  ['pehla'], ['dusra'], ['teesra'], ['baje'], ['main'], ['ghar'], ['pe'], ['mein'],
+  ['theek'], ['sahi'], ['bhaiya'], ['subah', 'subha', 'subeh', 'subh', 'savere'],
+  ['dopahar', 'dopehar', 'dupahar', 'dophar', 'dopeher'], ['shaam', 'sham', 'shyam']
+];
+const ENGLISH_WORDS = new Set((
+  'a about after again all am an and any are around at away be because been before ' +
+  'being but by call can come could day deliver delivery did do does done evening ' +
+  'for from get give go good had has have he help her here hi home how i if in ' +
+  'is it its just like little lost made make me morning my need next no not now ' +
+  'of off on one or order our out over pay please ready reattempt return said same ' +
+  'send she should sorry stay stop take than that the their them then there these ' +
+  'they thing this time to tomorrow today too travel travelling tried up us was we ' +
+  'were what when where which who will with would yes yesterday you your afternoon ' +
+  'works want missed phone customer address thanks thank confirm okay fine another ' +
+  'online choose schedule please arrange'
+).split(/\s+/));
+
 const R = {
   optout: /^\W*stop\W*$|\bstop (messag|send|bhej)|unsubscribe/i,
   abuse: /idiot|useless|go to hell|worst|bekaa?r|pagal|बेकार|பயனற்ற/i,
@@ -6,26 +66,233 @@ const R = {
   offtopic: /match|cricket|score|recommend|phone batao|मैच|மேட்ச்/i,
   prepaid: /pay.*online|online pay|\bupi\b|prepaid|ऑनलाइन|ஆன்லைன/i,
   rto: /never ordered|don'?t want|return it|cancel|order hi nahi|nahi chahiye|wapas|वापस|रद्द|ऑर्डर नहीं|ரத்து|ஆர்டர் செய்யவில்லை|வேண்டாம்|திருப்பி/i,
-  yes: /^\s*(yes|yeah|ok|haa?n|correct|sahi|हाँ|हां|सही|ஆம்|சரி)/i,
-  no: /^\s*(no\b|nahi|galat|नहीं|गलत|இல்லை|தவறு)/i
 };
-export const is = (name, t) => R[name].test(t);
+export const is = (name, text) => {
+  const words = tokens(text);
+  if (name === 'yes') return hasWord(words, YES_WORDS);
+  if (name === 'no') return hasWord(words, NO_WORDS);
+  return R[name].test(text);
+};
 
-export function language(t, current) {
-  if (/[\u0B80-\u0BFF]/.test(t)) return 'ta';
-  if (/[\u0900-\u097F]/.test(t)) return 'hi';
-  if (/\b(hai|hoon|nahi|tha|karo|lunga|jao|bhej|kal|parso|haan|tum|kya|aaj|chahiye)\b/i.test(t)) return 'hinglish';
-  return /^\W*(stop|ok)\W*$/i.test(t) || !/[a-z]/i.test(t) ? current : 'en';
+export function language(text, current) {
+  if (/[\u0B80-\u0BFF]/.test(text)) return 'ta';
+  if (/[\u0900-\u097F]/.test(text)) return 'hi';
+  if (is('optout', text)) return current;
+  const words = tokens(text);
+  if (words.length < 4 || words.every(word => /^\d+$/.test(word))) return current;
+  if (words.every(word => /^\d+$/.test(word) || matchesWord(word, [...YES_WORDS, ...NO_WORDS, ...STOP_WORDS]))) {
+    return current;
+  }
+
+  const markerKinds = new Set();
+  for (const word of words) {
+    const marker = HINGLISH_MARKERS.findIndex(group =>
+      group.some(alias => normalizeToken(alias) === word)
+    );
+    if (marker >= 0) markerKinds.add(marker);
+  }
+  if (markerKinds.size >= 2) return 'hinglish';
+  if (markerKinds.size) return current;
+
+  const englishCount = words.filter(word => ENGLISH_WORDS.has(word)).length;
+  return englishCount / words.length >= 0.6 ? 'en' : current;
 }
-export function when(t) {
-  const day = /day after tomorrow|\bparso|परसों|நாளை மறுநாள்/i.test(t) ? 2
-    : /tomorrow|\bkal\b|कल|நாளை/i.test(t) ? 1
-    : /\btoday\b|\baaj\b|आज|இன்று/i.test(t) ? 0 : undefined;
-  const slot = /morning|subah|सुबह|காலை/i.test(t) ? 'morning'
-    : /afternoon|dopahar|दोपहर|மதியம்/i.test(t) ? 'afternoon'
-    : /evening|sha+m\b|शाम|மாலை/i.test(t) ? 'evening' : undefined;
-  return { day, slot };
+
+const DAY_MS = 86_400_000;
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const MONTHS = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
+  apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7,
+  aug: 8, august: 8, sep: 9, sept: 9, september: 9, oct: 10,
+  october: 10, nov: 11, november: 11, dec: 12, december: 12
+};
+const toIso = date => date.toISOString().slice(0, 10);
+const fromIso = date => new Date(`${date}T00:00:00.000Z`);
+
+export function istToday(now = Date.now()) {
+  return toIso(new Date(now + IST_OFFSET_MS));
 }
+
+function addDays(date, count) {
+  const result = fromIso(date);
+  result.setUTCDate(result.getUTCDate() + count);
+  return toIso(result);
+}
+
+function dayDifference(date, today) {
+  return Math.round((fromIso(date) - fromIso(today)) / DAY_MS);
+}
+
+function isSunday(date) {
+  return fromIso(date).getUTCDay() === 0;
+}
+
+export function validateDeliveryDate(date, now = Date.now()) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || '')) return 'invalid';
+  const parsed = fromIso(date);
+  if (toIso(parsed) !== date) return 'invalid';
+  if (isSunday(date)) return 'sunday';
+  const offset = dayDifference(date, istToday(now));
+  return offset < 0 || offset > 3 ? 'outside' : undefined;
+}
+
+export function dateOptions(now = Date.now()) {
+  const today = istToday(now);
+  return [1, 2, 3]
+    .map(day => ({ date: addDays(today, day), day }))
+    .filter(option => !isSunday(option.date));
+}
+
+function dateForMonthDay(day, month, today, year) {
+  const isValidDay = (candidateYear, candidateMonth) => {
+    const date = toIso(new Date(Date.UTC(candidateYear, candidateMonth - 1, day)));
+    return fromIso(date).getUTCDate() === day
+      && Number(date.slice(5, 7)) === candidateMonth ? date : undefined;
+  };
+  if (month === undefined) {
+    const firstMonth = Number(today.slice(5, 7));
+    const firstYear = Number(today.slice(0, 4));
+    for (let offset = 0; offset < 12; offset++) {
+      const monthIndex = firstMonth - 1 + offset;
+      const candidateYear = firstYear + Math.floor(monthIndex / 12);
+      const candidateMonth = monthIndex % 12 + 1;
+      const date = isValidDay(candidateYear, candidateMonth);
+      if (date && date >= today) return date;
+    }
+    return null;
+  }
+
+  const candidateYear = year ?? Number(today.slice(0, 4));
+  let date = isValidDay(candidateYear, month);
+  if (!date) return null;
+  if (date < today && year === undefined) {
+    date = isValidDay(candidateYear + 1, month);
+    if (!date) return null;
+  }
+  return date;
+}
+
+function parseDate(text, today) {
+  const words = tokens(text);
+  const tomorrowIndex = words.findIndex(word => matchesWord(word, ['tomorrow']));
+  const dayAfterTomorrow = tomorrowIndex >= 2
+    && matchesWord(words[tomorrowIndex - 2], ['day'])
+    && matchesWord(words[tomorrowIndex - 1], ['after']);
+  const tamilDayAfterTomorrow = /நாளை மறுநாள்/i.test(text);
+  const relativeDay = dayAfterTomorrow || tamilDayAfterTomorrow
+    || hasWord(words, ['parso', 'parson', 'parsu', 'परसों']) ? 2
+    : hasWord(words, ['tomorrow', 'kal', 'kl', 'कल', 'நாளை']) ? 1
+    : hasWord(words, ['today', 'aaj', 'आज', 'இன்று']) ? 0
+    : undefined;
+  if (relativeDay !== undefined) return addDays(today, relativeDay);
+
+  const numericDate = text.match(/\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}))?\b/);
+  if (numericDate) {
+    return dateForMonthDay(+numericDate[1], +numericDate[2], today,
+      numericDate[3] ? +numericDate[3] : undefined);
+  }
+
+  const namedDate = text.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i);
+  if (namedDate) {
+    return dateForMonthDay(+namedDate[1], MONTHS[namedDate[2].toLowerCase()], today);
+  }
+
+  const bareDay = text.match(/^\s*(\d{1,2})(?:st|nd|rd|th)?(?=\s*(?:,|$))/i);
+  if (bareDay && +bareDay[1] >= 1 && +bareDay[1] <= 31) {
+    return dateForMonthDay(+bareDay[1], undefined, today);
+  }
+  if (bareDay) return null;
+  return undefined;
+}
+
+function hourSlot(hour) {
+  if (hour < 12) return 'morning';
+  if (hour <= 15) return 'afternoon';
+  return 'evening';
+}
+
+const SLOT_WORDS = {
+  morning: ['morning', 'subah', 'subha', 'subeh', 'subh', 'savere', 'सुबह', 'காலை'],
+  afternoon: ['afternoon', 'dopahar', 'dopehar', 'dupahar', 'dophar', 'dopeher', 'दोपहर', 'மதியம்'],
+  evening: ['evening', 'shaam', 'sham', 'shyam', 'शाम', 'மாலை']
+};
+const TIME_CONTEXT = [
+  'time', 'at', 'around', 'baje', 'ko', 'mein', 'aaj', 'kal', 'parso',
+  'today', 'tomorrow', 'slot', 'morning', 'afternoon'
+];
+
+function parseSlot(text, hasDate) {
+  const words = tokens(text);
+  const anyTime = hasWord(words, ['anytime'])
+    || hasWord(words, ['any']) && hasWord(words, ['time'])
+    || hasWord(words, ['koi']) && hasWord(words, ['bhi']) && hasWord(words, ['time', 'samay']);
+  if (anyTime) {
+    return 'afternoon';
+  }
+  const timeContext = words.some(word =>
+    /^\d{1,2}(?::\d{2})?$/.test(word) || hasWord([word], TIME_CONTEXT)
+  );
+  for (const [slot, aliases] of Object.entries(SLOT_WORDS)) {
+    if (words.some(word => (word !== 'sam' || timeContext)
+      && aliases.some(alias => normalizeToken(alias) === word))) return slot;
+  }
+  for (const [slot, aliases] of Object.entries(SLOT_WORDS)) {
+    if (words.some(word => {
+      if (slot === 'evening' && word === 'sam' && !timeContext) return false;
+      return matchesWord(word, aliases) || slot === 'evening' && word === 'sam' && timeContext;
+    })) return slot;
+  }
+
+  const markedTime = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+  const bajeTime = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(?:baje|बजे|மணி)\b/i);
+  const clockTime = text.match(/\b(\d{1,2}):(\d{2})\b/);
+  const trailingHour = hasDate && text.match(/,\s*(\d{1,2})\s*$/);
+  const match = markedTime || bajeTime || clockTime || trailingHour;
+  if (!match) return undefined;
+
+  let hour = +match[1];
+  if (hour > 23) return undefined;
+  if (markedTime) {
+    const meridian = match[3].toLowerCase();
+    hour = hour % 12 + (meridian === 'pm' ? 12 : 0);
+  }
+  return hourSlot(hour);
+}
+
+function selectedOption(text, options) {
+  if (!options?.length) return undefined;
+  const words = tokens(text);
+  const numeric = words.length === 1 && /^[1-3]$/.test(words[0])
+    ? +words[0]
+    : words.length === 2 && words[0] === 'option' && /^[1-3]$/.test(words[1])
+      ? +words[1] : undefined;
+  const number = numeric
+    ?? (hasWord(words, ['pehla', 'पहला']) ? 1
+      : hasWord(words, ['dusra', 'दूसरा']) ? 2
+      : hasWord(words, ['teesra', 'तीसरा']) ? 3 : undefined);
+  return number && options[number - 1] ? number : undefined;
+}
+
+export function when(text, now = Date.now(), offeredOptions = []) {
+  const option = selectedOption(text, offeredOptions);
+  const date = parseDate(text, istToday(now));
+  const hasDate = date !== undefined
+    || /\b\d{1,2}[/-]\d{1,2}\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(text)
+    || /^\s*\d{1,2}(?:st|nd|rd|th)?(?=\s*(?:,|$))/i.test(text);
+  const slot = parseSlot(text, hasDate);
+  if (option) return { option, slot };
+
+  if (date === undefined) return { slot };
+  if (date === null) return { dateError: 'invalid', slot };
+  const dateError = validateDeliveryDate(date, now);
+  return {
+    date: dateError ? undefined : date,
+    day: dateError ? undefined : dayDifference(date, istToday(now)),
+    dateError,
+    slot
+  };
+}
+
 export function address(t) {
   const pincode = t.match(/(?<!\d)\d{5,7}(?!\d)/)?.[0];
   if (!pincode) return null;

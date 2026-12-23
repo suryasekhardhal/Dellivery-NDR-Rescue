@@ -45,7 +45,7 @@ function ConversationList({ conversations, selectedId, onSelect }) {
   );
 }
 
-function ConversationDetail({ conversation, onTakeover, onReply }) {
+function ConversationDetail({ conversation, onTakeover, onHandback, onReply }) {
   const [reply, setReply] = useState('');
   if (!conversation) {
     return (
@@ -73,7 +73,11 @@ function ConversationDetail({ conversation, onTakeover, onReply }) {
         </div>
         <div className="detail-actions">
           <span className={`status status-${conversation.status}`}>{conversation.status}</span>
-          {conversation.status !== 'human' && (
+          {conversation.status === 'human' ? (
+            <button className="secondary-button" type="button" onClick={onHandback}>
+              Hand back to agent
+            </button>
+          ) : (
             <button className="secondary-button" type="button" onClick={onTakeover}>Take over</button>
           )}
         </div>
@@ -160,6 +164,16 @@ export default function OpsApp() {
     }
   }
 
+  async function handBack() {
+    if (!selectedId) return;
+    try {
+      await postJson(`/api/ops/conversations/${selectedId}/handback`);
+      await refresh();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
   async function sendHumanReply(text) {
     if (!selectedId) return;
     try {
@@ -238,6 +252,7 @@ export default function OpsApp() {
             <ConversationDetail
               conversation={detail}
               onTakeover={takeOver}
+              onHandback={handBack}
               onReply={sendHumanReply}
             />
           </section>

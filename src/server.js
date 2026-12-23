@@ -1,9 +1,12 @@
 import express from 'express';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { conversations, start, startNdr, receive, takeOver, humanReply } from './agent.js';
+import {
+  conversations, conversationMessages, start, startNdr, receive, takeOver, handBack, humanReply
+} from './agent.js';
 import { startPolling } from './intake.js';
 import { logError } from './safety.js';
+import { TMS } from './tms.js';
 const app = express();
 app.use(express.json());
 app.use(express.static(resolve(fileURLToPath(new URL('..', import.meta.url)), 'dist')));
@@ -62,9 +65,23 @@ app.post('/api/ops/conversations/:id/takeover', (req, res) => {
   takeOver(c);
   res.json({ conversation: conversationSummary(c) });
 });
+app.post('/api/ops/conversations/:id/handback', (req, res) => {
+  const c = getConversation(req.params.id);
+  if (!c) return res.status(404).json({ error: 'unknown conversation' });
+  try {
+    handBack(c);
+  } catch (error) {
+    if (error.status === 409) return res.status(409).json({ error: error.message });
+    throw error;
+  }
+  res.json({ conversation: conversationSummary(c) });
+});
 app.post('/api/ops/conversations/:id/replies', (req, res) => {
   const c = getConversation(req.params.id);
   if (!c) return res.status(404).json({ error: 'unknown conversation' });
+  if (c.state === 'optout' || c.state === 'closed') {
+    return res.status(409).json({ error: 'conversation is closed' });
+  }
   if (typeof req.body?.text !== 'string' || !req.body.text.trim()) {
     return res.status(400).json({ error: 'text required' });
   }
@@ -94,6 +111,25 @@ app.get('/api/ops/metrics', (req, res) => {
   });
 });
 if (process.env.EVAL_HOOKS === '1') {
+  app.get('/api/chat/conversations/:id/messages', (req, res) => {
+    const c = conversations.get(req.params.id);
+    if (!c) return res.status(404).json({ error: 'unknown conversation' });
+    res.json({ messages: conversationMessages(c) });
+  });
+  app.post('/api/dev/ndr', wrap(async (req, res) => {
+    const { tms_api_key, reason_code, language } = req.body || {};
+    if (![tms_api_key, reason_code, language].every(value =>
+      typeof value === 'string' && value.trim()
+    )) {
+      return res.status(400).json({ error: 'tms_api_key, reason_code and language required' });
+    }
+    const result = await new TMS(tms_api_key).createSandboxNdr(reason_code, language);
+    const awb = result?.awb || result?.data?.awb;
+    if (typeof awb !== 'string' || !awb) {
+      throw Object.assign(new Error('TMS sandbox response did not include an AWB'), { status: 502 });
+    }
+    res.json({ awb });
+  }));
   app.post('/api/eval/conversations', wrap(async (req, res) => {
     const { awb, tms_api_key } = req.body || {};
     if (!awb || !tms_api_key) return res.status(400).json({ error: 'awb and tms_api_key required' });

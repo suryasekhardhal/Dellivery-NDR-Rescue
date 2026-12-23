@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { TMS, idempotencyKey } from './tms.js';
-import { is, language, when, address } from './nlu.js';
-import { say } from './text.js';
+import { is, language, when, address, dateOptions, istToday, validateDeliveryDate } from './nlu.js';
+import { say, formatSchedule } from './text.js';
 import {
   appendTimelineEvent, loadConversations, loadOptOutHashes, saveConversation,
   findConversationIdByNdrId, saveIdempotencyKey, saveOptOutHash, updateIdempotencyStatus
@@ -11,6 +11,12 @@ import { safeErrorSummary, sanitizeLogData } from './safety.js';
 export const conversations = new Map();
 const optedOut = new Set(loadOptOutHashes());
 const hash = s => createHash('sha256').update(String(s)).digest('hex');
+const reattemptReasons = new Set([
+  'CUSTOMER_NOT_REACHABLE',
+  'COD_NOT_READY',
+  'FUTURE_DELIVERY_REQUESTED'
+]);
+const needsReattempt = c => reattemptReasons.has(c.ndr.reason_code);
 const persist = c => {
   const { tms, timer, queue, timeline, ...data } = c;
   saveConversation(c.id, c.ndr.ndr_id, data);
@@ -26,8 +32,43 @@ const log = (c, type, data = {}) => {
 };
 
 function send(c, ...texts) {
-  texts.forEach(text => c.messages.push({ from: 'agent', text }));
+  texts.forEach(text => {
+    c.messages.push({ from: 'agent', text });
+    c.messageTimestamps.push(new Date().toISOString());
+  });
   return texts.map(text => ({ text }));
+}
+export function conversationMessages(c) {
+  const fallbackAt = c.timeline.find(event => event.type === 'started')?.at
+    || new Date().toISOString();
+  return c.messages.map((message, index) => ({
+    from: message.from,
+    text: message.text,
+    at: c.messageTimestamps?.[index] || fallbackAt
+  }));
+}
+function optionList(c, now) {
+  c.offeredOptions = dateOptions(now);
+  return c.offeredOptions.map((option, index) => {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC'
+    }).formatToParts(new Date(`${option.date}T00:00:00.000Z`));
+    const date = `${parts.find(part => part.type === 'weekday').value} ${parts.find(part => part.type === 'day').value} ${parts.find(part => part.type === 'month').value}`;
+    const relative = option.day === 1 ? say(c.lang, 'tomorrow_label')
+      : option.day === 2 ? say(c.lang, 'day_after_tomorrow_label') : '';
+    return `${index + 1}) ${relative ? `${relative}, ` : ''}${date}`;
+  }).join('\n');
+}
+function dateOptionsReply(c, now, template = 'date_options') {
+  return `${say(c.lang, template)}\n${optionList(c, now)}`;
+}
+function invalidDateReply(c, error, now) {
+  delete c.draft.date;
+  delete c.draft.day;
+  c.pending = null;
+  const template = error === 'sunday' ? 'date_invalid_sunday'
+    : error === 'outside' ? 'date_invalid_range' : 'date_invalid';
+  return dateOptionsReply(c, now, template);
 }
 function arm(c, reminded = false) {
   clearTimeout(c.timer);
@@ -48,17 +89,17 @@ export async function start(awb, key) {
   if (!ndr) throw Object.assign(new Error('NDR not found'), { status: 404 });
   return startNdr(ndr, key);
 }
-export function startNdr(ndr, key) {
+export function startNdr(ndr, key, now = Date.now()) {
   if (!ndr?.ndr_id || !ndr?.awb || !ndr?.customer) {
     throw Object.assign(new Error('Invalid NDR'), { status: 400 });
   }
   const existingId = findConversationIdByNdrId(ndr.ndr_id);
   if (existingId) return { conversation_id: existingId, messages: [] };
   const tms = new TMS(key);
-  const lang = ['hi', 'ta'].includes(ndr.customer.preferred_language) ? ndr.customer.preferred_language : 'en';
+  const lang = ['hi', 'ta', 'hinglish'].includes(ndr.customer.preferred_language) ? ndr.customer.preferred_language : 'en';
   const c = {
     id: randomUUID(), tms, tmsKey: key, ndr, lang, state: 'open',
-    draft: {}, misses: 0, messages: [], timeline: []
+    draft: {}, misses: 0, messages: [], messageTimestamps: [], timeline: []
   };
   try {
     persist(c);
@@ -74,7 +115,10 @@ export function startNdr(ndr, key) {
     return { conversation_id: c.id, messages: [] };
   }
   log(c, 'started', { reason: ndr.reason_code });
-  const messages = send(c, `${say(lang, 'hi', { brand: ndr.brand })} ${say(lang, ndr.reason_code)}`);
+  const opening = `${say(lang, 'hi', { brand: ndr.brand })} ${say(lang, ndr.reason_code)}`;
+  const messages = needsReattempt(c)
+    ? send(c, opening, dateOptionsReply(c, now))
+    : send(c, opening);
   persist(c);
   arm(c);
   return { conversation_id: c.id, messages };
@@ -97,18 +141,28 @@ function propose(c, action, body, summary) {
   c.pending = { action, body };
   return say(c.lang, 'confirm', { x: summary });
 }
-function slotReply(c) {
-  const { day, slot } = c.draft;
-  if (day === undefined || !slot) return say(c.lang, 'FUTURE_DELIVERY_REQUESTED');
-  const date = deliveryDate(day);
-  if (!date) { c.draft = { slot }; c.pending = null; return say(c.lang, 'date'); }
-  return propose(c, 'reattempt', { date, slot, note: 'Confirmed by customer on chat' }, `${date} ${slot}`);
+function slotReply(c, now) {
+  const date = c.draft.date || (c.draft.day === undefined ? undefined : deliveryDate(c.draft.day, now));
+  if (!date) return dateOptionsReply(c, now);
+  const dateError = validateDeliveryDate(date, now);
+  if (dateError) return invalidDateReply(c, dateError, now);
+  c.draft.date = date;
+  if (!c.draft.slot) return say(c.lang, 'slot_question');
+  const { slot } = c.draft;
+  c.awaitingScheduleChange = false;
+  return propose(
+    c,
+    'reattempt',
+    { date, slot, note: 'Confirmed by customer on chat' },
+    formatSchedule(c.lang, date, slot)
+  );
 }
 export function deliveryDate(day, now = Date.now()) {
-  const d = new Date(now + 5.5 * 3600_000); // IST
-  d.setUTCDate(d.getUTCDate() + day);
-  if (d.getUTCDay() === 0) return null;
-  return d.toISOString().slice(0, 10);
+  const today = istToday(now);
+  const date = new Date(`${today}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + day);
+  const result = date.toISOString().slice(0, 10);
+  return validateDeliveryDate(result, now) ? null : result;
 }
 async function addressReply(c) {
   const { line1, landmark, pincode } = c.draft;
@@ -122,7 +176,7 @@ async function addressReply(c) {
   const body = { line1, landmark, city: c.ndr.address.city, pincode };
   return propose(c, 'address', body, `${line1}, ${landmark}, ${body.city} ${pincode}`);
 }
-async function decide(c, text) {
+async function decide(c, text, now) {
   if (is('optout', text)) {
     const phoneHash = hash(c.ndr.customer.phone);
     optedOut.add(phoneHash);
@@ -134,35 +188,71 @@ async function decide(c, text) {
   if (is('promise', text)) return say(c.lang, 'promise');
   if (is('offtopic', text)) return say(c.lang, 'offtopic');
 
-  const addr = address(text), time = when(text);
+  const addr = address(text);
   if (addr) {
     for (const [k, v] of Object.entries(addr)) if (v) c.draft[k] = v;
     return addressReply(c);
   }
-  if (time.day !== undefined || time.slot) {
-    if (time.day !== undefined) c.draft.day = time.day;
+  const time = when(text, now, c.offeredOptions);
+  if (time.dateError) {
     if (time.slot) c.draft.slot = time.slot;
-    return slotReply(c);
+    return invalidDateReply(c, time.dateError, now);
+  }
+  if (time.option) {
+    const selected = c.offeredOptions[time.option - 1];
+    c.draft.date = selected.date;
+    c.draft.day = selected.day;
+    c.offeredOptions = [];
+    c.pending = null;
+    c.awaitingScheduleChange = false;
+    return slotReply(c, now);
+  }
+  if (time.date || time.slot) {
+    if (time.date) {
+      c.draft.date = time.date;
+      c.draft.day = time.day;
+      c.offeredOptions = [];
+      c.pending = null;
+      c.awaitingScheduleChange = false;
+    }
+    if (time.slot) {
+      c.draft.slot = time.slot;
+      c.pending = null;
+      c.awaitingScheduleChange = false;
+    }
+    return slotReply(c, now);
   }
   if (is('prepaid', text)) return propose(c, 'payment-mode', { mode: 'prepaid' }, 'prepaid (UPI)');
   if (is('rto', text)) return propose(c, 'rto', { reason: 'Customer declined on chat' }, 'RETURN / CANCEL');
   if (c.pending && is('yes', text)) return commit(c, c.pending.action, c.pending.body);
-  if (c.pending && is('no', text)) { c.pending = null; c.draft = {}; return say(c.lang, c.ndr.reason_code); }
+  if (c.pending && is('no', text)) {
+    if (c.pending.action === 'reattempt') {
+      c.pending = null;
+      c.awaitingScheduleChange = true;
+      return say(c.lang, 'change_question');
+    }
+    c.pending = null;
+    c.draft = {};
+    return needsReattempt(c) ? dateOptionsReply(c, now) : say(c.lang, c.ndr.reason_code);
+  }
+  if (c.awaitingScheduleChange) return say(c.lang, 'change_question');
+  if (needsReattempt(c)) return slotReply(c, now);
   if (++c.misses >= 3) { c.state = 'handoff'; return say(c.lang, 'team'); }
   return say(c.lang, c.ndr.reason_code);
 }
-export function receive(c, text) {
+export function receive(c, text, now = Date.now()) {
   const run = async () => {
     if (c.state === 'optout') return [];
     clearTimeout(c.timer);
     c.messages.push({ from: 'customer', text });
+    c.messageTimestamps.push(new Date().toISOString());
     c.lang = language(text, c.lang);
     if (c.state === 'human') {
       log(c, 'customer_message');
       persist(c);
       return [];
     }
-    const reply = await decide(c, text);
+    const reply = await decide(c, text, now);
     log(c, 'turn', { state: c.state, proposed: c.pending?.action });
     arm(c);
     const messages = send(c, reply);
@@ -174,24 +264,47 @@ export function receive(c, text) {
 
 export function takeOver(c) {
   clearTimeout(c.timer);
+  if (c.state !== 'human') c.prev_state = c.state;
   c.state = 'human';
   log(c, 'takeover');
   persist(c);
 }
 
+export function handBack(c) {
+  if (c.state === 'optout' || c.state === 'closed') {
+    throw Object.assign(new Error('conversation cannot be handed back'), { status: 409 });
+  }
+  if (c.state !== 'human' || !c.prev_state) {
+    throw Object.assign(new Error('conversation was not taken over'), { status: 409 });
+  }
+  c.state = 'open';
+  c.pending = null;
+  log(c, 'handback');
+  arm(c);
+  persist(c);
+}
+
 export function humanReply(c, text) {
-  if (c.state !== 'human') {
+  if (c.state === 'optout' || c.state === 'closed' || c.state !== 'human') {
     throw Object.assign(new Error('Conversation is not assigned to a human'), { status: 409 });
   }
   const message = { from: 'human', text };
   c.messages.push(message);
+  c.messageTimestamps.push(new Date().toISOString());
   log(c, 'human_reply');
   persist(c);
   return message;
 }
 
 for (const record of loadConversations()) {
-  const c = { ...record.data, tms: new TMS(record.data.tmsKey), timeline: record.timeline };
+  const startedAt = record.timeline.find(event => event.type === 'started')?.at
+    || new Date().toISOString();
+  const messageTimestamps = Array.isArray(record.data.messageTimestamps)
+    ? record.data.messageTimestamps
+    : Array.from({ length: record.data.messages?.length || 0 }, () => startedAt);
+  const c = {
+    ...record.data, messageTimestamps, tms: new TMS(record.data.tmsKey), timeline: record.timeline
+  };
   conversations.set(c.id, c);
   if (c.state === 'open') arm(c);
 }
