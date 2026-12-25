@@ -33,7 +33,8 @@ function ConversationList({ conversations, selectedId, onSelect }) {
         >
           <span className="row-top">
             <strong>{conversation.awb}</strong>
-            <span className={`status status-${conversation.status}`}>{conversation.status}</span>
+            <span className={`status status-${conversation.status}`}>{conversation.status_label}</span>
+            {conversation.needs_attention && <span className="attention-stamp">Needs attention</span>}
           </span>
           <span className="row-reason">{conversation.reason || 'Unknown reason'}</span>
           <span className="row-meta">
@@ -72,16 +73,31 @@ function ConversationDetail({ conversation, onTakeover, onHandback, onReply }) {
           <h2>{conversation.awb}</h2>
         </div>
         <div className="detail-actions">
-          <span className={`status status-${conversation.status}`}>{conversation.status}</span>
+          <span className={`status status-${conversation.status}`}>{conversation.status_label}</span>
+          {conversation.customer_chat_url && (
+            <a className="secondary-button" href={conversation.customer_chat_url}>Open as customer</a>
+          )}
           {conversation.status === 'human' ? (
             <button className="secondary-button" type="button" onClick={onHandback}>
               Hand back to agent
             </button>
-          ) : (
+          ) : !['optout', 'queued'].includes(conversation.status) && (
             <button className="secondary-button" type="button" onClick={onTakeover}>Take over</button>
           )}
         </div>
       </header>
+      <section className="detail-facts" aria-label="Conversation details">
+        <p><strong>Misses</strong><span>{conversation.misses}</span></p>
+        <p><strong>Pending proposal</strong><span>{conversation.pending_proposal || 'None'}</span></p>
+        <p>
+          <strong>Last TMS write</strong>
+          <span>
+            {conversation.last_write
+              ? `${conversation.last_write.action}: ${conversation.last_write.status}`
+              : 'No writes'}
+          </span>
+        </p>
+      </section>
       <div className="ops-messages">
         {conversation.messages.map((message, index) => (
           <div className={`ops-bubble ${message.from}`} key={index}>
@@ -95,7 +111,9 @@ function ConversationDetail({ conversation, onTakeover, onHandback, onReply }) {
         <ol className="timeline">
           {conversation.timeline.map((event, index) => (
             <li key={`${event.at}-${index}`}>
-              <span className="timeline-type">{event.type.replaceAll('_', ' ')}</span>
+              <span className="timeline-type">
+                {event.trigger || event.type.replaceAll('_', ' ')}
+              </span>
               <time>{new Date(event.at).toLocaleString()}</time>
             </li>
           ))}
@@ -117,7 +135,9 @@ function ConversationDetail({ conversation, onTakeover, onHandback, onReply }) {
 }
 
 export default function OpsApp() {
-  const [filters, setFilters] = useState({ status: '', reason: '', language: '' });
+  const [filters, setFilters] = useState({
+    status: '', reason: '', language: '', needs_attention: ''
+  });
   const [conversations, setConversations] = useState([]);
   const [metrics, setMetrics] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
@@ -220,10 +240,17 @@ export default function OpsApp() {
             <div className="inbox-heading"><h2>Conversations</h2><span>{conversations.length}</span></div>
             <div className="filters">
               <label>
+                Attention
+                <select name="needs_attention" value={filters.needs_attention} onChange={updateFilter}>
+                  <option value="">All conversations</option>
+                  <option value="true">Needs attention</option>
+                </select>
+              </label>
+              <label>
                 Status
                 <select name="status" value={filters.status} onChange={updateFilter}>
                   <option value="">All statuses</option>
-                  {['open', 'human', 'done', 'handoff', 'optout', 'closed'].map(value => <option key={value}>{value}</option>)}
+                  {['open', 'human', 'queued', 'done', 'handoff', 'optout', 'closed'].map(value => <option key={value}>{value}</option>)}
                 </select>
               </label>
               <label>

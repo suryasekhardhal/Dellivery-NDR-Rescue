@@ -35,6 +35,29 @@ function hasWord(textTokens, aliases) {
   return textTokens.some(token => matchesWord(token, aliases));
 }
 
+export function isAnyChoice(text) {
+  const words = tokens(text);
+  return hasWord(words, ['anything', 'anytime', 'whenever'])
+    || words.includes('any') && words.includes('time')
+    || words.some(word => ['koi', 'kuch', 'kabhi'].includes(word)) && words.includes('bhi')
+    || /(?:कोई|कुछ|कभी)\s*भी|எதுவும்|எப்போதும்/u.test(text);
+}
+
+export function isAnyTime(text) {
+  const words = tokens(text);
+  return words.includes('any') && words.includes('time')
+    || words.some(word => ['koi', 'kuch', 'kabhi'].includes(word))
+      && words.includes('bhi') && words.some(word => ['time', 'samay'].includes(word));
+}
+
+export function scheduleQuestion(text) {
+  const words = tokens(text).filter(word => !['the', 'please', 'just'].includes(word));
+  if (words.length !== 1) return undefined;
+  if (hasWord(words, ['day', 'date', 'din', 'दिन', 'நாள்', 'தேதி'])) return 'day';
+  if (hasWord(words, ['time', 'samay', 'समय', 'நேரம்'])) return 'time';
+  return undefined;
+}
+
 const YES_WORDS = ['yes', 'yeah', 'yep', 'ok', 'okay', 'correct', 'sahi', 'haan', 'han', 'ha', 'haa', 'haanji', 'हाँ', 'हां', 'सही', 'ஆம்', 'சரி'];
 const NO_WORDS = ['no', 'nahi', 'nahin', 'nai', 'na', 'नहीं', 'गलत', 'இல்லை', 'தவறு'];
 const STOP_WORDS = ['stop', 'unsubscribe'];
@@ -197,6 +220,12 @@ function parseDate(text, today) {
     return dateForMonthDay(+namedDate[1], MONTHS[namedDate[2].toLowerCase()], today);
   }
 
+  const revisedDay = text.match(/\b(?:make\s+it|change(?:\s+it)?\s+to|set\s+(?:it\s+)?to)\s+(\d{1,2})(?:st|nd|rd|th)?\b/i);
+  if (revisedDay) {
+    const day = +revisedDay[1];
+    return day >= 1 && day <= 31 ? dateForMonthDay(day, undefined, today) : null;
+  }
+
   const bareDay = text.match(/^\s*(\d{1,2})(?:st|nd|rd|th)?(?=\s*(?:,|$))/i);
   if (bareDay && +bareDay[1] >= 1 && +bareDay[1] <= 31) {
     return dateForMonthDay(+bareDay[1], undefined, today);
@@ -223,12 +252,7 @@ const TIME_CONTEXT = [
 
 function parseSlot(text, hasDate) {
   const words = tokens(text);
-  const anyTime = hasWord(words, ['anytime'])
-    || hasWord(words, ['any']) && hasWord(words, ['time'])
-    || hasWord(words, ['koi']) && hasWord(words, ['bhi']) && hasWord(words, ['time', 'samay']);
-  if (anyTime) {
-    return 'afternoon';
-  }
+  if (isAnyChoice(text)) return 'afternoon';
   const timeContext = words.some(word =>
     /^\d{1,2}(?::\d{2})?$/.test(word) || hasWord([word], TIME_CONTEXT)
   );
@@ -262,10 +286,13 @@ function parseSlot(text, hasDate) {
 function selectedOption(text, options) {
   if (!options?.length) return undefined;
   const words = tokens(text);
-  const numeric = words.length === 1 && /^[1-3]$/.test(words[0])
-    ? +words[0]
-    : words.length === 2 && words[0] === 'option' && /^[1-3]$/.test(words[1])
-      ? +words[1] : undefined;
+  const numericWords = words.filter(word => /^[1-3]$/.test(word));
+  const numeric = words.length === 1 && numericWords.length === 1
+    ? +numericWords[0]
+    : words.includes('option') && numericWords.length === 1
+      ? +numericWords[0]
+      : words.length > 1 && numericWords.length === 1
+        ? +numericWords[0] : undefined;
   const number = numeric
     ?? (hasWord(words, ['pehla', 'पहला']) ? 1
       : hasWord(words, ['dusra', 'दूसरा']) ? 2

@@ -72,6 +72,10 @@ export class TMS {
     const list = Array.isArray(r) ? r : r.data || r.items || r.events || r.ndrs || [r];
     return list.find(n => n.awb === awb);
   }
+  async shipment(awb) {
+    const result = await this.request('GET', `/v1/shipments/${encodeURIComponent(awb)}`);
+    return result.data?.shipment || result.shipment || result.data || result;
+  }
   async *openNdrs() {
     for (let page = 1; page; ) {
       const r = await this.request('GET', `/v1/ndr?status=open&page=${page}&per_page=50`);

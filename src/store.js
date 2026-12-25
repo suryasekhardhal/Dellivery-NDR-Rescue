@@ -26,7 +26,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS timeline_events_conversation
     ON timeline_events(conversation_id, id);
   CREATE TABLE IF NOT EXISTS opt_out_hashes (
-    phone_hash TEXT PRIMARY KEY,
+    opt_out_hash TEXT PRIMARY KEY,
     created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -41,6 +41,11 @@ db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS conversations_ndr_id
     ON conversations(ndr_id);
 `);
+const optOutColumns = db.pragma('table_info(opt_out_hashes)');
+if (optOutColumns.some(column => column.name === 'phone_hash')
+  && !optOutColumns.some(column => column.name === 'opt_out_hash')) {
+  db.exec('ALTER TABLE opt_out_hashes RENAME COLUMN phone_hash TO opt_out_hash');
+}
 
 const insertConversation = db.prepare(`
   INSERT INTO conversations (id, ndr_id, data_json, updated_at)
@@ -104,12 +109,12 @@ export function findConversationIdByNdrId(ndrId) {
 }
 
 export function loadOptOutHashes() {
-  return db.prepare('SELECT phone_hash FROM opt_out_hashes').pluck().all();
+  return db.prepare('SELECT opt_out_hash FROM opt_out_hashes').pluck().all();
 }
 
-export function saveOptOutHash(phoneHash) {
-  db.prepare('INSERT OR IGNORE INTO opt_out_hashes (phone_hash, created_at) VALUES (?, ?)')
-    .run(phoneHash, new Date().toISOString());
+export function saveOptOutHash(optOutHash) {
+  db.prepare('INSERT OR IGNORE INTO opt_out_hashes (opt_out_hash, created_at) VALUES (?, ?)')
+    .run(optOutHash, new Date().toISOString());
 }
 
 export function saveIdempotencyKey(key, ndrId, action, body) {
@@ -126,4 +131,14 @@ export function saveIdempotencyKey(key, ndrId, action, body) {
 export function updateIdempotencyStatus(key, status) {
   db.prepare('UPDATE idempotency_keys SET status = ?, updated_at = ? WHERE key = ?')
     .run(status, new Date().toISOString(), key);
+}
+
+export function getLastIdempotencyWrite(ndrId) {
+  return db.prepare(`
+    SELECT action, status, updated_at
+    FROM idempotency_keys
+    WHERE ndr_id = ?
+    ORDER BY updated_at DESC, rowid DESC
+    LIMIT 1
+  `).get(String(ndrId)) || null;
 }

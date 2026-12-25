@@ -10,7 +10,7 @@ export function startPolling(key) {
     try {
       for await (const ndr of new TMS(key).openNdrs()) {
         try {
-          startNdr(ndr, key);
+          await startNdr(ndr, key);
         } catch (e) {
           logError('Unable to start NDR conversation', e);
         }

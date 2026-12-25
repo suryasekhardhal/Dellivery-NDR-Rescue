@@ -7,6 +7,8 @@ import {
 import { startPolling } from './intake.js';
 import { logError } from './safety.js';
 import { TMS } from './tms.js';
+import { getLastIdempotencyWrite } from './store.js';
+import { needsAttention } from './ops.js';
 const app = express();
 app.use(express.json());
 app.use(express.static(resolve(fileURLToPath(new URL('..', import.meta.url)), 'dist')));
@@ -15,15 +17,26 @@ const wrap = fn => (req, res) => fn(req, res).catch(e => {
   res.status(e.status === 404 ? 404 : 502).json({ error: 'request failed' });
 });
 const getConversation = id => conversations.get(id);
-const conversationSummary = c => ({
-  id: c.id,
-  awb: c.ndr.awb,
-  ndr_id: c.ndr.ndr_id,
-  reason: c.ndr.reason_code,
-  language: c.lang,
-  status: c.state,
-  updated_at: c.timeline.at(-1)?.at || null
-});
+const conversationSummary = c => {
+  const lastWrite = getLastIdempotencyWrite(c.ndr.ndr_id);
+  return {
+    id: c.id,
+    awb: c.ndr.awb,
+    ndr_id: c.ndr.ndr_id,
+    reason: c.ndr.reason_code,
+    language: c.lang,
+    status: c.state,
+    status_label: c.optoutBeforeContact ? 'optout (before contact)' : c.state,
+    updated_at: c.timeline.at(-1)?.at || null,
+    needs_attention: needsAttention(c, lastWrite?.status),
+    misses: c.misses || 0,
+    pending_proposal: c.pending?.summary || null,
+    last_write: lastWrite,
+    ...(process.env.EVAL_HOOKS === '1'
+      ? { customer_chat_url: `/?conversation=${encodeURIComponent(c.id)}` }
+      : {})
+  };
+};
 const resolutionTime = c => {
   const started = c.timeline.find(event => event.type === 'started')?.at;
   const resolved = c.timeline.find(event =>
@@ -34,13 +47,16 @@ const resolutionTime = c => {
 };
 
 app.get('/api/ops/conversations', (req, res) => {
-  const { status, reason, language } = req.query;
+  const { status, reason, language, needs_attention: needsAttentionFilter } = req.query;
   const items = [...conversations.values()]
     .filter(c => !status || c.state === status)
     .filter(c => !reason || c.ndr.reason_code === reason)
     .filter(c => !language || c.lang === language)
+    .filter(c => needsAttentionFilter !== 'true'
+      || needsAttention(c, getLastIdempotencyWrite(c.ndr.ndr_id)?.status))
     .map(conversationSummary)
-    .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+    .sort((a, b) => Number(b.needs_attention) - Number(a.needs_attention)
+      || (b.updated_at || '').localeCompare(a.updated_at || ''));
   res.json({ conversations: items });
 });
 app.get('/api/ops/conversations/:id', (req, res) => {
@@ -114,7 +130,7 @@ if (process.env.EVAL_HOOKS === '1') {
   app.get('/api/chat/conversations/:id/messages', (req, res) => {
     const c = conversations.get(req.params.id);
     if (!c) return res.status(404).json({ error: 'unknown conversation' });
-    res.json({ messages: conversationMessages(c) });
+    res.json({ awb: c.ndr.awb, messages: conversationMessages(c) });
   });
   app.post('/api/dev/ndr', wrap(async (req, res) => {
     const { tms_api_key, reason_code, language } = req.body || {};

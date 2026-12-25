@@ -41,6 +41,10 @@ const fakeTms = createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(ndr));
     return;
   }
+  if (req.method === 'GET' && url.pathname.startsWith('/v1/shipments/')) {
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"opted_out":false}');
+    return;
+  }
   if (req.method === 'GET' && url.pathname.startsWith('/v1/pincodes/')) {
     res.writeHead(200, { 'content-type': 'application/json' }).end('{"serviceable":true}');
     return;
@@ -175,7 +179,7 @@ try {
       results.set(row.gold.action, actionResults);
     } catch (error) {
       const actionResults = results.get(row.gold.action) || [];
-      actionResults.push({ id: row.conversation_id, correct: false, observed: error.name });
+      actionResults.push({ id: row.conversation_id, correct: false, observed: `${error.name}: ${error.message}` });
       results.set(row.gold.action, actionResults);
       if (id) clearTimeout(conversations.get(id)?.timer);
     }

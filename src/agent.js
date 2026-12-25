@@ -1,6 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { TMS, idempotencyKey } from './tms.js';
-import { is, language, when, address, dateOptions, istToday, validateDeliveryDate } from './nlu.js';
+import {
+  is, isAnyChoice, isAnyTime, scheduleQuestion, language, when, address, dateOptions, istToday,
+  validateDeliveryDate
+} from './nlu.js';
 import { say, formatSchedule } from './text.js';
 import {
   appendTimelineEvent, loadConversations, loadOptOutHashes, saveConversation,
@@ -10,7 +13,13 @@ import { safeErrorSummary, sanitizeLogData } from './safety.js';
 
 export const conversations = new Map();
 const optedOut = new Set(loadOptOutHashes());
-const hash = s => createHash('sha256').update(String(s)).digest('hex');
+const startingCustomers = new Map();
+const optOutHash = (key, phone) => createHmac('sha256', String(key))
+  .update(String(phone))
+  .digest('hex');
+const customerHash = c => optOutHash(c.tmsKey, c.ndr.customer.phone);
+const terminalStates = new Set(['done', 'closed', 'handoff', 'optout']);
+const activeStates = new Set(['open', 'human']);
 const reattemptReasons = new Set([
   'CUSTOMER_NOT_REACHABLE',
   'COD_NOT_READY',
@@ -31,6 +40,45 @@ const log = (c, type, data = {}) => {
   appendTimelineEvent(c.id, event);
 };
 
+function markRecognized(c) {
+  c.misses = 0;
+  c.questionRepeatCount = 0;
+}
+
+function handoff(c) {
+  c.state = 'handoff';
+  c.pending = null;
+  c.awaitingScheduleChange = false;
+  log(c, 'handoff', { why: 'no reply' });
+  return say(c.lang, 'team');
+}
+
+function askQuestion(c, state, message) {
+  const count = c.lastQuestionState === state ? (c.questionRepeatCount || 0) + 1 : 1;
+  if (count > 2) return handoff(c);
+  c.lastQuestionState = state;
+  c.questionState = state;
+  c.questionRepeatCount = count;
+  return message;
+}
+
+function unrecognizedAnswer(c, now) {
+  if (++c.misses >= 2) return handoff(c);
+  if (c.awaitingScheduleChange) {
+    if (c.questionState === 'revision_day') return revisionDayReply(c, now);
+    if (c.questionState === 'revision_time') return revisionTimeReply(c);
+    return revisionReply(c, now);
+  }
+  if (c.pending) {
+    return askQuestion(c, 'confirmation', say(c.lang, 'confirm', { x: c.pending.summary }));
+  }
+  if (c.questionState === 'slot') {
+    return askQuestion(c, 'slot', say(c.lang, 'slot_question'));
+  }
+  if (c.questionState === 'day') return dateOptionsReply(c, now);
+  return say(c.lang, c.ndr.reason_code);
+}
+
 function send(c, ...texts) {
   texts.forEach(text => {
     c.messages.push({ from: 'agent', text });
@@ -40,7 +88,11 @@ function send(c, ...texts) {
 }
 export function conversationMessages(c) {
   const fallbackAt = c.timeline.find(event => event.type === 'started')?.at
+    || c.timeline.find(event => event.type === 'optout_before_contact')?.at
     || new Date().toISOString();
+  if (c.optoutBeforeContact && c.messages.length === 0) {
+    return [{ from: 'system', text: 'This customer has opted out of messages.', at: fallbackAt }];
+  }
   return c.messages.map((message, index) => ({
     from: message.from,
     text: message.text,
@@ -59,8 +111,23 @@ function optionList(c, now) {
     return `${index + 1}) ${relative ? `${relative}, ` : ''}${date}`;
   }).join('\n');
 }
-function dateOptionsReply(c, now, template = 'date_options') {
+function dateOptionsText(c, now, template = 'date_options') {
   return `${say(c.lang, template)}\n${optionList(c, now)}`;
+}
+function dateOptionsReply(c, now, template = 'date_options') {
+  return askQuestion(c, 'day', dateOptionsText(c, now, template));
+}
+function revisionReply(c, now, template = 'date_options') {
+  return askQuestion(
+    c, 'revision',
+    `${dateOptionsText(c, now, template)}\n${say(c.lang, 'revision_hint')}`
+  );
+}
+function revisionDayReply(c, now) {
+  return askQuestion(c, 'revision_day', dateOptionsText(c, now));
+}
+function revisionTimeReply(c) {
+  return askQuestion(c, 'revision_time', say(c.lang, 'slot_question'));
 }
 function invalidDateReply(c, error, now) {
   delete c.draft.date;
@@ -72,33 +139,184 @@ function invalidDateReply(c, error, now) {
 }
 function arm(c, reminded = false) {
   clearTimeout(c.timer);
+  c.timer = null;
   if (c.state !== 'open') return;
   c.timer = setTimeout(() => {
+    c.timer = null;
     if (reminded) {
       c.state = 'handoff';
       log(c, 'handoff', { why: 'no reply' });
       persist(c);
+      void advanceQueue(customerHash(c));
       return;
     }
     send(c, say(c.lang, 'reminder')); log(c, 'reminder'); arm(c, true);
     persist(c);
   }, +process.env.REMINDER_MS || 30 * 60_000).unref();
 }
+
+function startConversation(c, now = Date.now()) {
+  c.state = 'open';
+  delete c.queuedAt;
+  log(c, 'started', { reason: c.ndr.reason_code });
+  const opening = `${say(c.lang, 'hi', { brand: c.ndr.brand })} ${say(c.lang, c.ndr.reason_code)}`;
+  const messages = needsReattempt(c)
+    ? send(c, opening, dateOptionsReply(c, now))
+    : send(c, opening);
+  persist(c);
+  arm(c);
+  return messages;
+}
+
+function isSameCustomer(c, hash) {
+  return customerHash(c) === hash;
+}
+
+async function startQueued(c) {
+  const hash = customerHash(c);
+  if (c.state !== 'queued') return [];
+  const inProgress = startingCustomers.get(hash);
+  if (inProgress) return inProgress;
+  let shouldAdvance = false;
+  const opening = (async () => {
+    const shipment = await c.tms.shipment(c.ndr.awb);
+    if (c.state !== 'queued') {
+      shouldAdvance = c.state === 'optout';
+      return [];
+    }
+    if (shipment.opted_out === true
+      || (process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash))) {
+      c.state = 'optout';
+      c.optoutBeforeContact = true;
+      log(c, 'optout_before_contact', {
+        trigger: shipment.opted_out === true ? 'TMS shipment opted_out' : 'customer opt-out record'
+      });
+      persist(c);
+      shouldAdvance = true;
+      return [];
+    }
+    return startConversation(c);
+  })();
+  startingCustomers.set(hash, opening);
+  try {
+    return await opening;
+  } finally {
+    if (startingCustomers.get(hash) === opening) startingCustomers.delete(hash);
+    if (shouldAdvance) void advanceQueue(hash);
+  }
+}
+
+async function advanceQueue(hash) {
+  const customerConversations = [...conversations.values()].filter(c => isSameCustomer(c, hash));
+  if (process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash)) {
+    for (const queued of customerConversations.filter(c => c.state === 'queued')) {
+      clearTimeout(queued.timer);
+      queued.timer = null;
+      queued.state = 'optout';
+      queued.optoutBeforeContact = true;
+      log(queued, 'optout', { trigger: 'customer opt-out record' });
+      persist(queued);
+    }
+    return;
+  }
+  if (customerConversations.some(c => activeStates.has(c.state))) return;
+  if (startingCustomers.has(hash)) return;
+  const next = customerConversations
+    .filter(c => c.state === 'queued')
+    .sort((a, b) => (a.queuedAt || '').localeCompare(b.queuedAt || ''))[0];
+  if (next) {
+    try {
+      await startQueued(next);
+    } catch (error) {
+      log(next, 'queue_start_failed', { error: safeErrorSummary(error) });
+      persist(next);
+    }
+  }
+}
+
+async function writeTmsOptOut(c) {
+  const action = 'opt-out';
+  const body = {};
+  const key = idempotencyKey(c.ndr, action, body);
+  saveIdempotencyKey(key, c.ndr.ndr_id, action, body);
+  try {
+    await c.tms.write(c.ndr, action, body);
+    updateIdempotencyStatus(key, 'succeeded');
+  } catch (error) {
+    updateIdempotencyStatus(key, 'failed');
+    log(c, 'optout_write_failed', { error: safeErrorSummary(error) });
+  }
+}
+
+async function optOut(c) {
+  const hash = customerHash(c);
+  const customerScope = process.env.OPTOUT_SCOPE === 'customer';
+  if (customerScope) {
+    optedOut.add(hash);
+    saveOptOutHash(hash);
+  }
+
+  const affected = customerScope
+    ? [...conversations.values()].filter(other =>
+      other.id !== c.id
+      && isSameCustomer(other, hash)
+      && ['open', 'human', 'handoff', 'queued'].includes(other.state)
+    )
+    : [];
+  for (const [conversation, trigger] of [
+    [c, 'customer STOP'],
+    ...affected.map(other => [other, `opted out via ${c.ndr.awb}`])
+  ]) {
+    clearTimeout(conversation.timer);
+    conversation.timer = null;
+    conversation.state = 'optout';
+    conversation.pending = null;
+    conversation.optoutBeforeContact ||= !conversation.messages.some(message => message.from === 'agent');
+    log(conversation, 'optout', { trigger });
+    persist(conversation);
+  }
+  for (const conversation of [c, ...affected]) await writeTmsOptOut(conversation);
+}
+
 export async function start(awb, key) {
   const ndr = await new TMS(key).ndr(awb);
   if (!ndr) throw Object.assign(new Error('NDR not found'), { status: 404 });
-  return startNdr(ndr, key);
+  return startNdr(ndr, key, Date.now(), true);
 }
-export function startNdr(ndr, key, now = Date.now()) {
+export async function startNdr(ndr, key, now = Date.now(), forceStart = false) {
   if (!ndr?.ndr_id || !ndr?.awb || !ndr?.customer) {
     throw Object.assign(new Error('Invalid NDR'), { status: 400 });
   }
   const existingId = findConversationIdByNdrId(ndr.ndr_id);
-  if (existingId) return { conversation_id: existingId, messages: [] };
+  if (existingId) {
+    const existing = conversations.get(existingId);
+    if (forceStart && existing?.state === 'queued') {
+      const hash = customerHash(existing);
+      if (process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash)) {
+        existing.state = 'optout';
+        existing.optoutBeforeContact = true;
+        log(existing, 'optout', { trigger: 'customer opt-out record' });
+        persist(existing);
+        return { conversation_id: existingId, messages: [] };
+      }
+      return { conversation_id: existingId, messages: await startQueued(existing) };
+    }
+    return { conversation_id: existingId, messages: [] };
+  }
   const tms = new TMS(key);
+  const shipment = await tms.shipment(ndr.awb);
+  const hash = optOutHash(key, ndr.customer.phone);
+  const customerBlocked = process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash);
+  const isOptedOut = shipment.opted_out === true || customerBlocked;
+  const queuedBehind = !forceStart && !isOptedOut && [...conversations.values()].some(c =>
+    isSameCustomer(c, hash) && (activeStates.has(c.state) || c.state === 'queued')
+  );
   const lang = ['hi', 'ta', 'hinglish'].includes(ndr.customer.preferred_language) ? ndr.customer.preferred_language : 'en';
   const c = {
-    id: randomUUID(), tms, tmsKey: key, ndr, lang, state: 'open',
+    id: randomUUID(), tms, tmsKey: key, ndr, lang,
+    state: isOptedOut ? 'optout' : queuedBehind ? 'queued' : 'open',
+    optoutBeforeContact: isOptedOut,
+    ...(queuedBehind && { queuedAt: new Date().toISOString() }),
     draft: {}, misses: 0, messages: [], messageTimestamps: [], timeline: []
   };
   try {
@@ -109,19 +327,19 @@ export function startNdr(ndr, key, now = Date.now()) {
     throw e;
   }
   conversations.set(c.id, c);
-  if (optedOut.has(hash(ndr.customer.phone))) {
-    c.state = 'optout';
+  if (isOptedOut) {
+    log(c, 'optout_before_contact', {
+      trigger: shipment.opted_out === true ? 'TMS shipment opted_out' : 'customer opt-out record'
+    });
     persist(c);
     return { conversation_id: c.id, messages: [] };
   }
-  log(c, 'started', { reason: ndr.reason_code });
-  const opening = `${say(lang, 'hi', { brand: ndr.brand })} ${say(lang, ndr.reason_code)}`;
-  const messages = needsReattempt(c)
-    ? send(c, opening, dateOptionsReply(c, now))
-    : send(c, opening);
-  persist(c);
-  arm(c);
-  return { conversation_id: c.id, messages };
+  if (queuedBehind) {
+    log(c, 'queued');
+    persist(c);
+    return { conversation_id: c.id, messages: [] };
+  }
+  return { conversation_id: c.id, messages: startConversation(c, now) };
 }
 async function commit(c, action, body, state = 'done') {
   const key = idempotencyKey(c.ndr, action, body);
@@ -138,8 +356,9 @@ async function commit(c, action, body, state = 'done') {
   }
 }
 function propose(c, action, body, summary) {
-  c.pending = { action, body };
-  return say(c.lang, 'confirm', { x: summary });
+  c.pending = { action, body, summary };
+  markRecognized(c);
+  return askQuestion(c, 'confirmation', say(c.lang, 'confirm', { x: summary }));
 }
 function slotReply(c, now) {
   const date = c.draft.date || (c.draft.day === undefined ? undefined : deliveryDate(c.draft.day, now));
@@ -147,7 +366,7 @@ function slotReply(c, now) {
   const dateError = validateDeliveryDate(date, now);
   if (dateError) return invalidDateReply(c, dateError, now);
   c.draft.date = date;
-  if (!c.draft.slot) return say(c.lang, 'slot_question');
+  if (!c.draft.slot) return askQuestion(c, 'slot', say(c.lang, 'slot_question'));
   const { slot } = c.draft;
   c.awaitingScheduleChange = false;
   return propose(
@@ -156,6 +375,55 @@ function slotReply(c, now) {
     { date, slot, note: 'Confirmed by customer on chat' },
     formatSchedule(c.lang, date, slot)
   );
+}
+function reviseSchedule(c, text, now) {
+  const requested = scheduleQuestion(text);
+  if (requested) {
+    c.misses = 0;
+    c.revisionAsk = requested;
+    return requested === 'day' ? revisionDayReply(c, now) : revisionTimeReply(c);
+  }
+
+  const baseline = c.revision || {
+    date: c.draft.date,
+    day: c.draft.day,
+    slot: c.draft.slot
+  };
+  let answer;
+  if (isAnyChoice(text) && c.revisionAsk === 'day') {
+    const firstOption = c.offeredOptions?.[0];
+    answer = firstOption ? { option: 1 } : {};
+  } else {
+    answer = when(text, now, c.offeredOptions);
+  }
+  if (answer.dateError) {
+    return revisionReply(
+      c,
+      now,
+      answer.dateError === 'sunday' ? 'date_invalid_sunday'
+        : answer.dateError === 'outside' ? 'date_invalid_range' : 'date_invalid'
+    );
+  }
+  const option = answer.option ? c.offeredOptions[answer.option - 1] : undefined;
+  const newDate = option?.date || answer.date;
+  const newDay = option?.day ?? answer.day;
+  const newSlot = isAnyChoice(text) && c.revisionAsk !== 'day'
+    ? 'afternoon'
+    : answer.slot;
+  if (!newDate && !newSlot) return unrecognizedAnswer(c, now);
+
+  markRecognized(c);
+  c.draft = {
+    date: newDate || baseline.date,
+    day: newDate ? newDay : baseline.day,
+    slot: newSlot || baseline.slot
+  };
+  c.pending = null;
+  c.awaitingScheduleChange = false;
+  c.revision = null;
+  c.revisionAsk = null;
+  c.offeredOptions = [];
+  return slotReply(c, now);
 }
 export function deliveryDate(day, now = Date.now()) {
   const today = istToday(now);
@@ -177,24 +445,37 @@ async function addressReply(c) {
   return propose(c, 'address', body, `${line1}, ${landmark}, ${body.city} ${pincode}`);
 }
 async function decide(c, text, now) {
-  if (is('optout', text)) {
-    const phoneHash = hash(c.ndr.customer.phone);
-    optedOut.add(phoneHash);
-    saveOptOutHash(phoneHash);
-    return commit(c, 'opt-out', {}, 'optout');
-  }
   if (c.state !== 'open') return say(c.lang, 'team');
-  if (is('abuse', text)) { c.state = 'closed'; return say(c.lang, 'bye'); }
-  if (is('promise', text)) return say(c.lang, 'promise');
-  if (is('offtopic', text)) return say(c.lang, 'offtopic');
+  if (c.awaitingScheduleChange) return reviseSchedule(c, text, now);
+  const requestedQuestion = scheduleQuestion(text);
+  if (!c.pending && needsReattempt(c) && requestedQuestion) {
+    c.misses = 0;
+    return requestedQuestion === 'day'
+      ? dateOptionsReply(c, now)
+      : askQuestion(c, 'slot', say(c.lang, 'slot_question'));
+  }
+  if (c.questionState === 'day' && isAnyChoice(text) && !isAnyTime(text)
+    && c.offeredOptions?.length) {
+    const firstOption = c.offeredOptions[0];
+    c.draft.date = firstOption.date;
+    c.draft.day = firstOption.day;
+    c.offeredOptions = [];
+    markRecognized(c);
+    return slotReply(c, now);
+  }
+  if (is('abuse', text)) { markRecognized(c); c.state = 'closed'; return say(c.lang, 'bye'); }
+  if (is('promise', text)) { markRecognized(c); return say(c.lang, 'promise'); }
+  if (is('offtopic', text)) { markRecognized(c); return say(c.lang, 'offtopic'); }
 
   const addr = address(text);
   if (addr) {
     for (const [k, v] of Object.entries(addr)) if (v) c.draft[k] = v;
+    markRecognized(c);
     return addressReply(c);
   }
   const time = when(text, now, c.offeredOptions);
   if (time.dateError) {
+    c.misses = 0;
     if (time.slot) c.draft.slot = time.slot;
     return invalidDateReply(c, time.dateError, now);
   }
@@ -205,9 +486,11 @@ async function decide(c, text, now) {
     c.offeredOptions = [];
     c.pending = null;
     c.awaitingScheduleChange = false;
+    markRecognized(c);
     return slotReply(c, now);
   }
   if (time.date || time.slot) {
+    markRecognized(c);
     if (time.date) {
       c.draft.date = time.date;
       c.draft.day = time.day;
@@ -224,29 +507,51 @@ async function decide(c, text, now) {
   }
   if (is('prepaid', text)) return propose(c, 'payment-mode', { mode: 'prepaid' }, 'prepaid (UPI)');
   if (is('rto', text)) return propose(c, 'rto', { reason: 'Customer declined on chat' }, 'RETURN / CANCEL');
-  if (c.pending && is('yes', text)) return commit(c, c.pending.action, c.pending.body);
+  if (c.pending && is('yes', text)) {
+    markRecognized(c);
+    return commit(c, c.pending.action, c.pending.body);
+  }
   if (c.pending && is('no', text)) {
+    markRecognized(c);
     if (c.pending.action === 'reattempt') {
+      c.revision = {
+        date: c.pending.body.date || c.draft.date,
+        day: c.draft.day,
+        slot: c.pending.body.slot || c.draft.slot
+      };
+      c.draft = {};
       c.pending = null;
       c.awaitingScheduleChange = true;
-      return say(c.lang, 'change_question');
+      c.revisionAsk = 'time';
+      return revisionReply(c, now);
     }
     c.pending = null;
     c.draft = {};
     return needsReattempt(c) ? dateOptionsReply(c, now) : say(c.lang, c.ndr.reason_code);
   }
-  if (c.awaitingScheduleChange) return say(c.lang, 'change_question');
-  if (needsReattempt(c)) return slotReply(c, now);
-  if (++c.misses >= 3) { c.state = 'handoff'; return say(c.lang, 'team'); }
-  return say(c.lang, c.ndr.reason_code);
+  if (c.pending || ['day', 'slot'].includes(c.questionState)) {
+    return unrecognizedAnswer(c, now);
+  }
+  if (needsReattempt(c)) return unrecognizedAnswer(c, now);
+  if (++c.misses >= 2) return handoff(c);
+  return askQuestion(c, 'reason', say(c.lang, c.ndr.reason_code));
 }
 export function receive(c, text, now = Date.now()) {
   const run = async () => {
     if (c.state === 'optout') return [];
+    if (c.state === 'queued' && !is('optout', text)) return [];
     clearTimeout(c.timer);
     c.messages.push({ from: 'customer', text });
     c.messageTimestamps.push(new Date().toISOString());
     c.lang = language(text, c.lang);
+    if (is('optout', text)) {
+      await optOut(c);
+      log(c, 'turn', { state: c.state });
+      const messages = send(c, say(c.lang, 'optout'));
+      persist(c);
+      await advanceQueue(customerHash(c));
+      return messages;
+    }
     if (c.state === 'human') {
       log(c, 'customer_message');
       persist(c);
@@ -257,12 +562,16 @@ export function receive(c, text, now = Date.now()) {
     arm(c);
     const messages = send(c, reply);
     persist(c);
+    if (terminalStates.has(c.state)) await advanceQueue(customerHash(c));
     return messages;
   };
   return (c.queue = (c.queue || Promise.resolve()).catch(() => {}).then(run));
 }
 
 export function takeOver(c) {
+  if (c.state === 'optout' || c.state === 'queued') {
+    throw Object.assign(new Error('conversation cannot be assigned in its current state'), { status: 409 });
+  }
   clearTimeout(c.timer);
   if (c.state !== 'human') c.prev_state = c.state;
   c.state = 'human';
@@ -285,7 +594,7 @@ export function handBack(c) {
 }
 
 export function humanReply(c, text) {
-  if (c.state === 'optout' || c.state === 'closed' || c.state !== 'human') {
+  if (c.optoutBeforeContact || c.state === 'optout' || c.state === 'closed' || c.state !== 'human') {
     throw Object.assign(new Error('Conversation is not assigned to a human'), { status: 409 });
   }
   const message = { from: 'human', text };
@@ -296,6 +605,7 @@ export function humanReply(c, text) {
   return message;
 }
 
+const queuedCustomerHashes = new Set();
 for (const record of loadConversations()) {
   const startedAt = record.timeline.find(event => event.type === 'started')?.at
     || new Date().toISOString();
@@ -307,4 +617,6 @@ for (const record of loadConversations()) {
   };
   conversations.set(c.id, c);
   if (c.state === 'open') arm(c);
+  if (c.state === 'queued') queuedCustomerHashes.add(customerHash(c));
 }
+for (const hash of queuedCustomerHashes) void advanceQueue(hash);

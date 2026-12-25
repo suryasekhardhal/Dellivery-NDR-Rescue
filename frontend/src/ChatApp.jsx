@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 
 const CHAT_SESSION_KEY = 'dellivery-chat-session';
 
+function clearConversationQuery() {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has('conversation')) return;
+  url.searchParams.delete('conversation');
+  window.history.replaceState({}, '', url);
+}
+
 function readChatSession() {
   const saved = sessionStorage.getItem(CHAT_SESSION_KEY);
   if (!saved) return null;
@@ -18,6 +25,16 @@ function readChatSession() {
   return null;
 }
 
+function readInitialChatSession() {
+  const conversationId = new URLSearchParams(window.location.search).get('conversation');
+  if (conversationId) {
+    const session = { conversationId, awb: '' };
+    sessionStorage.setItem(CHAT_SESSION_KEY, JSON.stringify(session));
+    return session;
+  }
+  return readChatSession();
+}
+
 async function postJson(url, body) {
   const response = await fetch(url, {
     method: 'POST',
@@ -31,6 +48,9 @@ async function postJson(url, body) {
 
 async function getJson(url) {
   const response = await fetch(url);
+  if (response.status === 404) {
+    throw Object.assign(new Error('Unknown conversation'), { status: 404 });
+  }
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || 'Request failed');
   return data;
@@ -41,7 +61,7 @@ function mergeMessagesByIndex(existing, incoming) {
 }
 
 export default function ChatApp() {
-  const [savedSession] = useState(readChatSession);
+  const [savedSession] = useState(readInitialChatSession);
   const [awb, setAwb] = useState(savedSession?.awb || '');
   const [apiKey, setApiKey] = useState('');
   const [reasonCode, setReasonCode] = useState('CUSTOMER_NOT_REACHABLE');
@@ -69,10 +89,21 @@ export default function ChatApp() {
         if (!Array.isArray(data.messages)) throw new Error('Invalid conversation history');
         if (active) {
           setMessages(previous => mergeMessagesByIndex(previous, data.messages));
+          if (data.awb) {
+            setAwb(data.awb);
+            sessionStorage.setItem(CHAT_SESSION_KEY, JSON.stringify({ conversationId, awb: data.awb }));
+          }
           setError('');
         }
       } catch (requestError) {
-        if (active) setError(requestError.message);
+        if (active && requestError.status === 404) {
+          sessionStorage.removeItem(CHAT_SESSION_KEY);
+          clearConversationQuery();
+          setConversationId(null);
+          setMessages([]);
+          setAwb('');
+          setError('');
+        } else if (active) setError(requestError.message);
       } finally {
         loading = false;
       }
@@ -98,6 +129,7 @@ export default function ChatApp() {
       setAwb(awb);
       setConversationId(data.conversation_id);
       setMessages([]);
+      clearConversationQuery();
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -143,12 +175,15 @@ export default function ChatApp() {
 
   function newConversation() {
     sessionStorage.removeItem(CHAT_SESSION_KEY);
+    clearConversationQuery();
     setConversationId(null);
     setAwb('');
     setMessages([]);
     setText('');
     setError('');
   }
+
+  const optedOut = messages.some(message => message.from === 'system');
 
   return (
     <main className="phone-shell">
@@ -217,19 +252,21 @@ export default function ChatApp() {
             ))}
           </div>
           <p className="notice chat-error" role="status">{error}</p>
-          <form className="message-form" onSubmit={sendMessage}>
-            <label className="sr-only" htmlFor="message-input">Your message</label>
-            <input
-              id="message-input"
-              value={text}
-              onChange={event => setText(event.target.value)}
-              placeholder="Type a message"
-              required
-              autoComplete="off"
-              disabled={busy}
-            />
-            <button type="submit" aria-label="Send message" disabled={busy}>Send</button>
-          </form>
+          {!optedOut && (
+            <form className="message-form" onSubmit={sendMessage}>
+              <label className="sr-only" htmlFor="message-input">Your message</label>
+              <input
+                id="message-input"
+                value={text}
+                onChange={event => setText(event.target.value)}
+                placeholder="Type a message"
+                required
+                autoComplete="off"
+                disabled={busy}
+              />
+              <button type="submit" aria-label="Send message" disabled={busy}>Send</button>
+            </form>
+          )}
         </section>
       )}
     </main>

@@ -7,6 +7,7 @@ import { after, before, test } from 'node:test';
 import { formatSchedule, say } from '../src/text.js';
 import { is, language, when } from '../src/nlu.js';
 import { maskSensitiveText, sanitizeLogData } from '../src/safety.js';
+import { needsAttention } from '../src/ops.js';
 
 let agent;
 let db;
@@ -18,9 +19,15 @@ const writes = [];
 const appliedKeys = new Set();
 const writeAttempts = new Map();
 const sandboxRequests = [];
+const optedOutShipments = new Set();
+const ndrsByAwb = new Map();
+const optOutWrites = [];
+let originalOptOutScope;
 let TMS;
 
 before(async () => {
+  originalOptOutScope = process.env.OPTOUT_SCOPE;
+  process.env.OPTOUT_SCOPE = 'shipment';
   directory = mkdtempSync(join(tmpdir(), 'dellivery-tests-'));
   process.env.DB_PATH = join(directory, 'test.sqlite');
   process.env.REMINDER_MS = '60000';
@@ -37,15 +44,30 @@ before(async () => {
       res.writeHead(200, { 'content-type': 'application/json' }).end('{"awb":"sandbox-awb-1"}');
       return;
     }
+    if (req.method === 'GET' && url.pathname === '/v1/ndr') {
+      const ndr = ndrsByAwb.get(url.searchParams.get('awb'));
+      res.writeHead(ndr ? 200 : 404, { 'content-type': 'application/json' })
+        .end(ndr ? JSON.stringify(ndr) : '{}');
+      return;
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/v1/shipments/')) {
+      const awb = decodeURIComponent(url.pathname.slice('/v1/shipments/'.length));
+      res.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ opted_out: optedOutShipments.has(awb) }));
+      return;
+    }
     if (req.method === 'POST' && url.pathname.startsWith('/v1/shipments/')) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const key = req.headers['idempotency-key'];
       writeAttempts.set(key, (writeAttempts.get(key) || 0) + 1);
+      const awb = url.pathname.split('/')[3];
+      const action = url.pathname.split('/')[4];
+      if (action === 'opt-out') optOutWrites.push({ awb, key });
       if (!appliedKeys.has(key)) {
         appliedKeys.add(key);
         writes.push({
-          action: url.pathname.split('/')[4],
+          action,
           body: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'),
           key
         });
@@ -74,6 +96,8 @@ before(async () => {
 after(async () => {
   for (const conversation of agent.conversations.values()) clearTimeout(conversation.timer);
   db.close();
+  if (originalOptOutScope === undefined) delete process.env.OPTOUT_SCOPE;
+  else process.env.OPTOUT_SCOPE = originalOptOutScope;
   const closed = new Promise(resolve => server.close(resolve));
   server.closeAllConnections?.();
   await closed;
@@ -82,7 +106,7 @@ after(async () => {
 
 function createNdr(overrides = {}) {
   sequence++;
-  return {
+  const ndr = {
     ndr_id: `test-ndr-${sequence}`,
     awb: `test-awb-${sequence}`,
     brand: 'Test Shop',
@@ -95,6 +119,49 @@ function createNdr(overrides = {}) {
     address: { line1: 'Flat 1', city: 'Pune', pincode: '411001' },
     ...overrides
   };
+  ndrsByAwb.set(ndr.awb, ndr);
+  return ndr;
+}
+
+function startTestNdr(ndr, now = Date.now()) {
+  return agent.startNdr(ndr, `test-key-${ndr.ndr_id}`, now);
+}
+
+test('marks open conversations needing attention and clears the reminder flag after a reply', () => {
+  const now = Date.now();
+  const reminderAt = now - 60_001;
+  const conversation = {
+    state: 'open',
+    misses: 0,
+    timeline: [{ type: 'reminder', at: new Date(reminderAt).toISOString() }],
+    messages: [],
+    messageTimestamps: []
+  };
+
+  assert.equal(needsAttention(conversation, null, reminderAt + 60_000), false);
+  assert.equal(needsAttention(conversation, null, reminderAt + 60_001), true);
+  assert.equal(needsAttention(conversation, null, now), true);
+  conversation.messages.push({ from: 'customer', text: 'reply' });
+  conversation.messageTimestamps.push(new Date(now - 1).toISOString());
+  assert.equal(needsAttention(conversation, null, now), false);
+
+  conversation.misses = 2;
+  assert.equal(needsAttention(conversation, null, now), true);
+  conversation.misses = 0;
+  assert.equal(needsAttention(conversation, 'failed', now), true);
+  conversation.state = 'human';
+  assert.equal(needsAttention(conversation, 'failed', now), false);
+});
+
+async function withOptOutScope(scope, run) {
+  const previous = process.env.OPTOUT_SCOPE;
+  process.env.OPTOUT_SCOPE = scope;
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.OPTOUT_SCOPE;
+    else process.env.OPTOUT_SCOPE = previous;
+  }
 }
 
 test('creates a sandbox NDR with the selected reason and language', async () => {
@@ -109,7 +176,7 @@ test('creates a sandbox NDR with the selected reason and language', async () => 
 });
 
 test('exposes chat history with timestamps and only public message fields', async () => {
-  const { conversation_id } = agent.startNdr(createNdr({ reason_code: 'ADDRESS_ISSUE' }), 'test-key');
+  const { conversation_id } = await startTestNdr(createNdr({ reason_code: 'ADDRESS_ISSUE' }));
   const conversation = agent.conversations.get(conversation_id);
   await agent.receive(conversation, 'Hello');
   agent.takeOver(conversation);
@@ -123,8 +190,8 @@ test('exposes chat history with timestamps and only public message fields', asyn
   }
 });
 
-test('hands a conversation back to the agent and restarts its reminder', () => {
-  const { conversation_id } = agent.startNdr(createNdr(), 'test-key');
+test('hands a conversation back to the agent and restarts its reminder', async () => {
+  const { conversation_id } = await startTestNdr(createNdr());
   const conversation = agent.conversations.get(conversation_id);
   agent.takeOver(conversation);
   const humanTimer = conversation.timer;
@@ -139,33 +206,33 @@ test('hands a conversation back to the agent and restarts its reminder', () => {
   assert.equal(conversation.timeline.at(-1).type, 'handback');
 });
 
-test('refuses handback when not taken over, opted out, or closed', () => {
-  const notTakenOverId = agent.startNdr(createNdr(), 'test-key').conversation_id;
+test('refuses handback when not taken over, opted out, or closed', async () => {
+  const notTakenOverId = (await startTestNdr(createNdr())).conversation_id;
   const notTakenOver = agent.conversations.get(notTakenOverId);
   assert.throws(() => agent.handBack(notTakenOver), error => error.status === 409);
 
-  const optedOutId = agent.startNdr(createNdr(), 'test-key').conversation_id;
+  const optedOutId = (await startTestNdr(createNdr())).conversation_id;
   const optedOut = agent.conversations.get(optedOutId);
   agent.takeOver(optedOut);
   optedOut.state = 'optout';
   assert.throws(() => agent.handBack(optedOut), error => error.status === 409);
 
-  const closedId = agent.startNdr(createNdr(), 'test-key').conversation_id;
+  const closedId = (await startTestNdr(createNdr())).conversation_id;
   const closed = agent.conversations.get(closedId);
   agent.takeOver(closed);
   closed.state = 'closed';
   assert.throws(() => agent.handBack(closed), error => error.status === 409);
 });
 
-test('refuses a human reply after opt-out', () => {
-  const { conversation_id } = agent.startNdr(createNdr(), 'test-key');
+test('refuses a human reply after opt-out', async () => {
+  const { conversation_id } = await startTestNdr(createNdr());
   const conversation = agent.conversations.get(conversation_id);
   conversation.state = 'optout';
   assert.throws(() => agent.humanReply(conversation, 'Hello'), error => error.status === 409);
 });
 
 test('keeps the agent silent while a human has taken over', async () => {
-  const { conversation_id } = agent.startNdr(createNdr(), 'test-key');
+  const { conversation_id } = await startTestNdr(createNdr());
   const conversation = agent.conversations.get(conversation_id);
   agent.takeOver(conversation);
   const timer = conversation.timer;
@@ -178,7 +245,7 @@ test('keeps the agent silent while a human has taken over', async () => {
 });
 
 test('retries a lost reattempt response with one idempotent write', async () => {
-  const { conversation_id } = agent.startNdr(createNdr(), 'test-key');
+  const { conversation_id } = await startTestNdr(createNdr());
   const conversation = agent.conversations.get(conversation_id);
   const offset = [1, 2, 0].find(day => agent.deliveryDate(day) !== null);
   const dayText = ['today', 'tomorrow', 'day after tomorrow'][offset];
@@ -198,15 +265,15 @@ test('rejects a Sunday reattempt date', () => {
 });
 
 const dec23 = Date.UTC(2026, 11, 23, 6);
-function startReattempt(now = dec23, preferredLanguage = 'en') {
+async function startReattempt(now = dec23, preferredLanguage = 'en') {
   const ndr = createNdr();
   ndr.customer.preferred_language = preferredLanguage;
-  const { conversation_id } = agent.startNdr(ndr, 'test-key', now);
+  const { conversation_id } = await startTestNdr(ndr, now);
   return agent.conversations.get(conversation_id);
 }
 
 test('parses a numeric date and hour together', async () => {
-  const conversation = startReattempt();
+  const conversation = await startReattempt();
   await agent.receive(conversation, '24 , 12', dec23);
   assert.deepEqual(conversation.pending.body, {
     date: '2026-12-24',
@@ -216,14 +283,14 @@ test('parses a numeric date and hour together', async () => {
 });
 
 test('parses an ordinal month date and meridian time', async () => {
-  const conversation = startReattempt();
+  const conversation = await startReattempt();
   await agent.receive(conversation, '24th december, 12PM', dec23);
   assert.equal(conversation.pending.body.date, '2026-12-24');
   assert.equal(conversation.pending.body.slot, 'afternoon');
 });
 
 test('merges a known slot with a date supplied on the next turn', async () => {
-  const conversation = startReattempt();
+  const conversation = await startReattempt();
   const firstReply = await agent.receive(conversation, 'afternoon', dec23);
   assert.match(firstReply[0].text, /1\) Tomorrow, Thu 24 Dec/);
   await agent.receive(conversation, '24', dec23);
@@ -232,7 +299,7 @@ test('merges a known slot with a date supplied on the next turn', async () => {
 });
 
 test('maps anytime to afternoon when the date was already supplied', async () => {
-  const conversation = startReattempt();
+  const conversation = await startReattempt();
   const dateReply = await agent.receive(conversation, '24', dec23);
   assert.equal(dateReply[0].text, 'Which time works: morning, afternoon, or evening?');
   await agent.receive(conversation, 'anytime', dec23);
@@ -247,14 +314,14 @@ test('maps numeric and Hindi time phrases to the correct slot', async () => {
     ['16 baje', 'evening'],
     ['koi bhi time', 'afternoon']
   ]) {
-    const conversation = startReattempt();
+    const conversation = await startReattempt();
     await agent.receive(conversation, text, dec23);
     assert.equal(conversation.draft.slot, slot, text);
   }
 });
 
 test('uses the stored option list to resolve a numbered date choice', async () => {
-  const conversation = startReattempt();
+  const conversation = await startReattempt();
   await agent.receive(conversation, '1', dec23);
   assert.equal(conversation.draft.date, '2026-12-24');
   assert.equal(conversation.offeredOptions.length, 0);
@@ -262,32 +329,32 @@ test('uses the stored option list to resolve a numbered date choice', async () =
 });
 
 test('resolves Hinglish ordinal date choices from the stored options', async () => {
-  const first = startReattempt();
+  const first = await startReattempt();
   await agent.receive(first, 'pehla', dec23);
   assert.equal(first.draft.date, '2026-12-24');
 
-  const second = startReattempt(dec23, 'hinglish');
+  const second = await startReattempt(dec23, 'hinglish');
   await agent.receive(second, 'dusra', dec23);
   assert.equal(second.draft.date, '2026-12-25');
   assert.equal(second.lang, 'hinglish');
 });
 
 test('keeps preferred language unless the message gives strong evidence', async () => {
-  const hinglish = startReattempt(dec23, 'hinglish');
+  const hinglish = await startReattempt(dec23, 'hinglish');
   await agent.receive(hinglish, 'subha', dec23);
   assert.equal(hinglish.lang, 'hinglish');
   assert.equal(hinglish.draft.slot, 'morning');
 
-  const hindi = startReattempt(dec23, 'hi');
+  const hindi = await startReattempt(dec23, 'hi');
   await agent.receive(hindi, 'yes', dec23);
   assert.equal(hindi.lang, 'hi');
 
-  const unchanged = startReattempt(dec23, 'hinglish');
+  const unchanged = await startReattempt(dec23, 'hinglish');
   await agent.receive(unchanged, 'ok', dec23);
   await agent.receive(unchanged, '3', dec23);
   assert.equal(unchanged.lang, 'hinglish');
 
-  const tamil = startReattempt(dec23, 'hi');
+  const tamil = await startReattempt(dec23, 'hi');
   await agent.receive(tamil, 'வணக்கம்', dec23);
   assert.equal(tamil.lang, 'ta');
 });
@@ -325,14 +392,18 @@ test('normalizes typo-tolerant slot, day, yes and no words', () => {
   for (const word of ['nahi', 'nahin', 'nai', 'na']) assert.equal(is('no', word), true);
 });
 
-test('formats confirmation with a localized slot and keeps the schedule on no', async () => {
+test('formats confirmation and clears the schedule after no', async () => {
   assert.equal(formatSchedule('hi', '2026-12-26', 'afternoon'), 'Sat 26 Dec, दोपहर');
-  const conversation = startReattempt();
+  const conversation = await startReattempt();
   const proposal = await agent.receive(conversation, '26, afternoon', dec23);
   assert.match(proposal[0].text, /Sat 26 Dec, afternoon/);
   await agent.receive(conversation, 'no', dec23);
-  assert.equal(conversation.draft.date, '2026-12-26');
-  assert.equal(conversation.draft.slot, 'afternoon');
+  assert.deepEqual(conversation.draft, {});
+  assert.deepEqual(conversation.revision, {
+    date: '2026-12-26',
+    day: 3,
+    slot: 'afternoon'
+  });
   assert.equal(conversation.pending, null);
   assert.equal(conversation.awaitingScheduleChange, true);
   await agent.receive(conversation, 'morning', dec23);
@@ -340,23 +411,104 @@ test('formats confirmation with a localized slot and keeps the schedule on no', 
   assert.equal(conversation.pending.body.slot, 'morning');
 });
 
+async function confirmedReattempt(preferredLanguage = 'en') {
+  const conversation = await startReattempt(dec23, preferredLanguage);
+  await agent.receive(conversation, '24, afternoon', dec23);
+  await agent.receive(conversation, 'no', dec23);
+  return conversation;
+}
+
+test('no, then time, then evening confirms the original day with the new slot', async () => {
+  const conversation = await confirmedReattempt();
+  const revisionPrompt = conversation.messages.at(-1).text;
+  assert.match(revisionPrompt, /Choose a delivery day \(IST\):/);
+  assert.match(revisionPrompt, /You can also just tell me a time \(morning\/afternoon\/evening\)\./);
+
+  const slotPrompt = await agent.receive(conversation, 'time', dec23);
+  assert.equal(slotPrompt[0].text, say('en', 'slot_question'));
+  await agent.receive(conversation, 'evening', dec23);
+
+  assert.equal(conversation.pending.body.date, '2026-12-24');
+  assert.equal(conversation.pending.body.slot, 'evening');
+
+  const asksTime = await confirmedReattempt();
+  const timePrompt = await agent.receive(asksTime, 'the time', dec23);
+  assert.equal(timePrompt[0].text, say('en', 'slot_question'));
+
+  const asksDay = await confirmedReattempt();
+  const dayPrompt = await agent.receive(asksDay, 'day', dec23);
+  assert.match(dayPrompt[0].text, /Choose a delivery day \(IST\):/);
+  await agent.receive(asksDay, 'anything', dec23);
+  assert.equal(asksDay.pending.body.date, '2026-12-24');
+  assert.equal(asksDay.pending.body.slot, 'afternoon');
+});
+
+test('no, then anything proposes the afternoon slot', async () => {
+  const conversation = await confirmedReattempt();
+  await agent.receive(conversation, 'anything', dec23);
+  assert.equal(conversation.pending.body.date, '2026-12-24');
+  assert.equal(conversation.pending.body.slot, 'afternoon');
+});
+
+test('no, evening changes only the slot and combined schedule replies parse', async () => {
+  const conversation = await startReattempt();
+  await agent.receive(conversation, '24, morning', dec23);
+  await agent.receive(conversation, 'no, evening', dec23);
+  assert.equal(conversation.pending.body.date, '2026-12-24');
+  assert.equal(conversation.pending.body.slot, 'evening');
+
+  const changedDay = await confirmedReattempt();
+  await agent.receive(changedDay, 'no make it 26', dec23);
+  assert.equal(changedDay.pending.body.date, '2026-12-26');
+  assert.equal(changedDay.pending.body.slot, 'afternoon');
+
+  const combined = await confirmedReattempt();
+  await agent.receive(combined, 'evening 2', dec23);
+  assert.equal(combined.pending.body.date, '2026-12-25');
+  assert.equal(combined.pending.body.slot, 'evening');
+});
+
+test('two unrecognized revision replies hand off without repeating the question again', async () => {
+  const conversation = await confirmedReattempt();
+  const firstMiss = await agent.receive(conversation, 'nonsense', dec23);
+  assert.match(firstMiss[0].text, /Choose a delivery day \(IST\):/);
+  const secondMiss = await agent.receive(conversation, 'still nonsense', dec23);
+  assert.equal(secondMiss[0].text, say('en', 'team'));
+  assert.equal(conversation.state, 'handoff');
+  assert.equal(conversation.timeline.filter(event => event.type === 'handoff').length, 1);
+});
+
+test('revision prompts and answers work in Hinglish and Hindi', async () => {
+  for (const [lang, timeWord] of [['hinglish', 'shaam'], ['hi', 'शाम']]) {
+    const conversation = await confirmedReattempt(lang);
+    await agent.receive(conversation, 'time', dec23);
+    await agent.receive(conversation, timeWord, dec23);
+    assert.equal(conversation.pending.body.date, '2026-12-24');
+    assert.equal(conversation.pending.body.slot, 'evening');
+    assert.match(conversation.messages.at(-1).text, /Haan|हाँ|evening|शाम/);
+  }
+  for (const lang of ['en', 'hinglish', 'hi', 'ta']) {
+    assert.ok(say(lang, 'revision_hint').length > 0);
+  }
+});
+
 test('rejects Sunday and out-of-window dates while showing fresh options', async () => {
   const friday = Date.UTC(2026, 11, 25, 6);
-  const sundayConversation = startReattempt(friday);
+  const sundayConversation = await startReattempt(friday);
   const sundayReply = await agent.receive(sundayConversation, '27 Dec', friday);
   assert.match(sundayReply[0].text, /cannot schedule Sunday/);
   assert.match(sundayReply[0].text, /1\) Tomorrow, Sat 26 Dec/);
 
-  const outsideConversation = startReattempt();
+  const outsideConversation = await startReattempt();
   const outsideReply = await agent.receive(outsideConversation, '28 December', dec23);
   assert.match(outsideReply[0].text, /outside the next 3 days/);
   assert.match(outsideReply[0].text, /1\) Tomorrow, Thu 24 Dec/);
 });
 
 test('rejects a five-digit pincode without writing an address', async () => {
-  const { conversation_id } = agent.startNdr(createNdr({
+  const { conversation_id } = await startTestNdr(createNdr({
     reason_code: 'ADDRESS_ISSUE'
-  }), 'test-key');
+  }));
   const conversation = agent.conversations.get(conversation_id);
   const writeCount = writes.length;
   const reply = await agent.receive(conversation, 'Full address: Flat 12, Main Road, near SBI ATM, pincode 12345');
@@ -364,23 +516,176 @@ test('rejects a five-digit pincode without writing an address', async () => {
   assert.equal(writes.length, writeCount);
 });
 
-test('STOP opts out the phone and suppresses future greetings', async () => {
-  const ndr = createNdr();
-  const { conversation_id } = agent.startNdr(ndr, 'test-key');
-  const conversation = agent.conversations.get(conversation_id);
-  await agent.receive(conversation, 'STOP');
-  assert.equal(conversation.state, 'optout');
-  assert.equal(conversation.messages.at(-1).text, say('en', 'optout'));
+test('STOP cascades to other shipments in customer scope', async () => {
+  await withOptOutScope('customer', async () => {
+    const ndr = createNdr();
+    const otherNdr = createNdr({ customer: { ...ndr.customer } });
+    const currentId = (await agent.startNdr(ndr, 'tenant-cascade-key', Date.now(), true)).conversation_id;
+    const otherId = (await agent.startNdr(otherNdr, 'tenant-cascade-key', Date.now(), true)).conversation_id;
+    const current = agent.conversations.get(currentId);
+    const other = agent.conversations.get(otherId);
+    const beforeWrites = optOutWrites.length;
 
-  const nextNdr = createNdr({ customer: { ...ndr.customer } });
-  const next = agent.startNdr(nextNdr, 'test-key');
-  const optedOutConversation = agent.conversations.get(next.conversation_id);
-  assert.equal(optedOutConversation.state, 'optout');
-  assert.deepEqual(next.messages, []);
+    const confirmation = await agent.receive(current, 'STOP');
+
+    assert.equal(confirmation.length, 1);
+    assert.equal(confirmation[0].text, say('en', 'optout'));
+    assert.equal(current.state, 'optout');
+    assert.equal(current.timer, null);
+    assert.equal(other.state, 'optout');
+    assert.equal(other.timer, null);
+    assert.deepEqual(optOutWrites.slice(beforeWrites).map(write => write.awb).sort(), [
+      ndr.awb, otherNdr.awb
+    ].sort());
+    assert.ok(optOutWrites.slice(beforeWrites).every(write => write.key));
+    assert.equal(other.timeline.at(-1).trigger, `opted out via ${ndr.awb}`);
+  });
+});
+
+test('STOP affects only the current shipment in shipment scope', async () => {
+  await withOptOutScope('shipment', async () => {
+    const ndr = createNdr();
+    const otherNdr = createNdr({ customer: { ...ndr.customer } });
+    const currentId = (await agent.startNdr(ndr, 'tenant-shipment-key', Date.now(), true)).conversation_id;
+    const otherId = (await agent.startNdr(otherNdr, 'tenant-shipment-key', Date.now(), true)).conversation_id;
+    const current = agent.conversations.get(currentId);
+    const other = agent.conversations.get(otherId);
+    const beforeWrites = optOutWrites.length;
+    agent.takeOver(current);
+
+    await agent.receive(current, 'STOP');
+
+    assert.equal(current.state, 'optout');
+    assert.equal(current.timeline.at(-2).type, 'optout');
+    assert.equal(current.timeline.at(-2).trigger, 'customer STOP');
+    assert.equal(other.state, 'open');
+    assert.deepEqual(optOutWrites.slice(beforeWrites).map(write => write.awb), [ndr.awb]);
+  });
+});
+
+test('customer-scope STOP never affects another tenant', async () => {
+  await withOptOutScope('customer', async () => {
+    const ndr = createNdr();
+    const currentId = (await agent.startNdr(ndr, 'tenant-a-key')).conversation_id;
+    const current = agent.conversations.get(currentId);
+    await agent.receive(current, 'STOP');
+
+    const tenantB = createNdr({ customer: { ...ndr.customer } });
+    const result = await agent.startNdr(tenantB, 'tenant-b-key');
+    const conversation = agent.conversations.get(result.conversation_id);
+    assert.equal(conversation.state, 'open');
+    assert.ok(result.messages.length > 0);
+  });
+});
+
+test('queued conversation starts after the active conversation reaches handoff', async () => {
+  await withOptOutScope('shipment', async () => {
+    const firstNdr = createNdr({ reason_code: 'ADDRESS_ISSUE' });
+    const nextNdr = createNdr({ customer: { ...firstNdr.customer } });
+    const key = 'tenant-queue-key';
+    const firstId = (await agent.startNdr(firstNdr, key)).conversation_id;
+    const nextResult = await agent.startNdr(nextNdr, key);
+    const first = agent.conversations.get(firstId);
+    const next = agent.conversations.get(nextResult.conversation_id);
+
+    assert.equal(next.state, 'queued');
+    assert.deepEqual(nextResult.messages, []);
+    await agent.receive(first, 'unknown');
+    await agent.receive(first, 'unknown');
+    await agent.receive(first, 'unknown');
+
+    assert.equal(first.state, 'handoff');
+    assert.equal(next.state, 'open');
+    assert.ok(next.messages.some(message => message.from === 'agent'));
+    assert.ok(next.timeline.some(event => event.type === 'started'));
+  });
+});
+
+test('queued activation checks the shipment opt-out flag before its first message', async () => {
+  await withOptOutScope('shipment', async () => {
+    const firstNdr = createNdr({ reason_code: 'ADDRESS_ISSUE' });
+    const queuedNdr = createNdr({ customer: { ...firstNdr.customer } });
+    const key = 'tenant-queued-tms-optout-key';
+    const firstId = (await agent.startNdr(firstNdr, key)).conversation_id;
+    const queuedId = (await agent.startNdr(queuedNdr, key)).conversation_id;
+    const first = agent.conversations.get(firstId);
+    const queued = agent.conversations.get(queuedId);
+
+    optedOutShipments.add(queuedNdr.awb);
+    await agent.receive(first, 'unknown');
+    await agent.receive(first, 'unknown');
+    await agent.receive(first, 'unknown');
+
+    assert.equal(first.state, 'handoff');
+    assert.equal(queued.state, 'optout');
+    assert.equal(queued.messages.filter(message => message.from === 'agent').length, 0);
+    assert.equal(queued.timeline.at(-1).trigger, 'TMS shipment opted_out');
+  });
+});
+
+test('customer-scope STOP cancels queued conversations and blocks future NDRs', async () => {
+  await withOptOutScope('customer', async () => {
+    const firstNdr = createNdr();
+    const queuedNdr = createNdr({ customer: { ...firstNdr.customer } });
+    const key = 'tenant-queued-stop-key';
+    const firstId = (await agent.startNdr(firstNdr, key)).conversation_id;
+    const queuedResult = await agent.startNdr(queuedNdr, key);
+    const first = agent.conversations.get(firstId);
+    const queued = agent.conversations.get(queuedResult.conversation_id);
+    const beforeWrites = optOutWrites.length;
+
+    await agent.receive(first, 'STOP');
+
+    assert.equal(queued.state, 'optout');
+    assert.equal(queued.messages.length, 0);
+    assert.equal(queued.timeline.at(-1).trigger, `opted out via ${firstNdr.awb}`);
+    assert.deepEqual(optOutWrites.slice(beforeWrites).map(write => write.awb).sort(), [
+      firstNdr.awb, queuedNdr.awb
+    ].sort());
+
+    const future = createNdr({ customer: { ...firstNdr.customer } });
+    const futureResult = await agent.startNdr(future, key);
+    const futureConversation = agent.conversations.get(futureResult.conversation_id);
+    assert.equal(futureConversation.state, 'optout');
+    assert.deepEqual(futureResult.messages, []);
+  });
+});
+
+test('eval start force-starts an existing queued conversation', async () => {
+  await withOptOutScope('shipment', async () => {
+    const firstNdr = createNdr();
+    const queuedNdr = createNdr({ customer: { ...firstNdr.customer } });
+    const key = 'tenant-eval-queue-key';
+    const firstId = (await agent.startNdr(firstNdr, key)).conversation_id;
+    const queuedId = (await agent.startNdr(queuedNdr, key)).conversation_id;
+    assert.equal(agent.conversations.get(queuedId).state, 'queued');
+
+    const result = await agent.start(queuedNdr.awb, key);
+
+    assert.equal(result.conversation_id, queuedId);
+    assert.ok(result.messages.length > 0);
+    assert.equal(agent.conversations.get(queuedId).state, 'open');
+    assert.equal(agent.conversations.get(firstId).state, 'open');
+  });
+});
+
+test('TMS shipment opt-out prevents contact and does not log the phone', async () => {
+  const ndr = createNdr();
+  optedOutShipments.add(ndr.awb);
+
+  const result = await agent.startNdr(ndr, 'tenant-c-key');
+  const conversation = agent.conversations.get(result.conversation_id);
+
+  assert.equal(conversation.state, 'optout');
+  assert.deepEqual(result.messages, []);
+  assert.equal(conversation.timeline.at(-1).type, 'optout_before_contact');
+  assert.equal(JSON.stringify(conversation.timeline).includes(ndr.customer.phone), false);
+  assert.equal(agent.conversationMessages(conversation)[0].text, 'This customer has opted out of messages.');
+  assert.throws(() => agent.takeOver(conversation), error => error.status === 409);
 });
 
 test('refund and discount requests receive only the fixed refusal template', async () => {
-  const { conversation_id } = agent.startNdr(createNdr(), 'test-key');
+  const { conversation_id } = await startTestNdr(createNdr());
   const conversation = agent.conversations.get(conversation_id);
   const writeCount = writes.length;
   const reply = await agent.receive(conversation, 'Can I get a refund or discount?');
@@ -389,9 +694,9 @@ test('refund and discount requests receive only the fixed refusal template', asy
 });
 
 test('switches replies to the detected customer language', async () => {
-  const { conversation_id, messages } = agent.startNdr(createNdr({
+  const { conversation_id, messages } = await startTestNdr(createNdr({
     customer: { name: 'Test Customer', phone: '+911234567891', preferred_language: 'hi' }
-  }), 'test-key');
+  }));
   const conversation = agent.conversations.get(conversation_id);
   assert.equal(messages[0].text, `${say('hi', 'hi', { brand: 'Test Shop' })} ${say('hi', 'CUSTOMER_NOT_REACHABLE')}`);
   const reply = await agent.receive(conversation, 'வணக்கம்');
@@ -416,7 +721,7 @@ test('redacts phone, pincode, address and free-text values from log metadata', (
 });
 
 test('does not store raw customer text in timeline events', async () => {
-  const { conversation_id } = agent.startNdr(createNdr({ reason_code: 'ADDRESS_ISSUE' }), 'test-key');
+  const { conversation_id } = await startTestNdr(createNdr({ reason_code: 'ADDRESS_ISSUE' }));
   const conversation = agent.conversations.get(conversation_id);
   const customerText = 'My phone 9876543210, Flat 12, pin 12345';
   await agent.receive(conversation, customerText);

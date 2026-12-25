@@ -85,6 +85,7 @@ h1, h2, h3 { font-family: var(--head); font-weight: 700; letter-spacing: -.01em;
 .conversation-row.selected { background: var(--agent); box-shadow: inset 4px 0 var(--accent); }
 .row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .row-top strong { font: 600 13px var(--mono); }
+.attention-stamp { padding: 2px 5px; background: var(--red); color: #fff; font: 600 9px var(--mono); letter-spacing: .04em; text-transform: uppercase; }
 .row-reason, .row-meta { color: var(--muted); font: 400 11px var(--mono); }
 .status { display: inline-flex; padding: 2px 6px; border: 1px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); font: 600 10px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 .status-human { border-color: var(--accent); background: var(--accent); color: #fff; }
@@ -100,6 +101,10 @@ h1, h2, h3 { font-family: var(--head); font-weight: 700; letter-spacing: -.01em;
 .detail-heading h2 { font: 600 20px var(--mono); }
 .detail-heading .eyebrow { margin-bottom: 4px; }
 .detail-actions { display: flex; align-items: center; gap: 10px; }
+.detail-actions a { text-decoration: none; }
+.detail-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.detail-facts p { display: grid; gap: 4px; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.detail-facts strong { color: var(--muted); font: 500 10px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
 .secondary-button { height: 34px; padding: 0 12px; border: 1px solid var(--ink); border-radius: 3px; background: #fff; color: var(--ink); font-size: 13px; font-weight: 700; }
 .secondary-button:hover { background: var(--ink); color: var(--paper); }
 .ops-messages { display: flex; max-height: 265px; flex-direction: column; gap: 10px; overflow: auto; padding: 16px 2px; }
@@ -129,5 +134,7 @@ h1, h2, h3 { font-family: var(--head); font-weight: 700; letter-spacing: -.01em;
   .workbench { grid-template-columns: 1fr; }
   .inbox { max-height: 320px; border-right: 0; border-bottom: 1px solid var(--ink); }
   .conversation-view { min-height: 430px; padding: 16px 12px; }
+  .detail-facts { grid-template-columns: 1fr; }
+  .detail-actions { flex-wrap: wrap; justify-content: flex-end; }
   .page-heading { align-items: start; flex-direction: column; gap: 6px; }
 }
