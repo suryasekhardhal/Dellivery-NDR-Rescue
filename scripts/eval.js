@@ -87,6 +87,7 @@ const { conversations, start, receive } = await import('../src/agent.js');
 const { say } = await import('../src/text.js');
 const results = new Map();
 const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms));
+const evaluationTime = Date.parse('2025-01-06T12:00:00+05:30');
 
 function dayOffset(date, startAt) {
   const start = new Date(startAt + 5.5 * 60 * 60 * 1000);
@@ -164,12 +165,12 @@ function judge(row, conversation, writes, startedAt) {
 try {
   for (const row of rows) {
     let id;
-    const startedAt = Date.now();
+    const startedAt = evaluationTime;
     try {
-      const startResult = await start(row.conversation_id, `eval-${row.conversation_id}`);
+      const startResult = await start(row.conversation_id, `eval-${row.conversation_id}`, evaluationTime);
       id = startResult.conversation_id;
       const conversation = conversations.get(id);
-      for (const text of row.customer_turns) await receive(conversation, text);
+      for (const text of row.customer_turns) await receive(conversation, text, evaluationTime);
       if (row.gold.action === 'no_reply') await sleep(30);
       clearTimeout(conversation.timer);
       const writes = writesByNdr.get(row.conversation_id) || [];

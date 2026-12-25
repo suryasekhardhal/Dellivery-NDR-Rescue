@@ -1,9 +1,15 @@
-import { mkdirSync, chmodSync } from 'node:fs';
+import { accessSync, chmodSync, constants, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 
 const filename = resolve(process.env.DB_PATH || 'data/rescue.sqlite');
-mkdirSync(dirname(filename), { recursive: true });
+const databaseDirectory = dirname(filename);
+try {
+  mkdirSync(databaseDirectory, { recursive: true });
+  accessSync(databaseDirectory, constants.W_OK);
+} catch {
+  throw new Error(`DB_PATH directory is not writable: ${databaseDirectory}`);
+}
 
 export const db = new Database(filename);
 chmodSync(filename, 0o600);

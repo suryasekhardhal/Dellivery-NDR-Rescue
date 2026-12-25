@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: dellivery-ndr-rescue
+    runtime: node
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    disk:
+      name: rescue-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: EVAL_HOOKS
+        value: "1"
+      - key: OPTOUT_SCOPE
+        value: shipment
+      - key: DB_PATH
+        value: /var/data/rescue.sqlite
+      - key: NODE_VERSION
+        value: "20"
+      - key: NODE_ENV
+        value: production
+      - key: TMS_API_KEY
+        sync: false

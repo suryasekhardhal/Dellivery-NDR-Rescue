@@ -14,6 +14,8 @@ import { safeErrorSummary, sanitizeLogData } from './safety.js';
 export const conversations = new Map();
 const optedOut = new Set(loadOptOutHashes());
 const startingCustomers = new Map();
+const optOutScope = () => process.env.OPTOUT_SCOPE || 'shipment';
+const reminderMs = Number(process.env.REMINDER_MS) || 30 * 60_000;
 const optOutHash = (key, phone) => createHmac('sha256', String(key))
   .update(String(phone))
   .digest('hex');
@@ -152,7 +154,7 @@ function arm(c, reminded = false) {
     }
     send(c, say(c.lang, 'reminder')); log(c, 'reminder'); arm(c, true);
     persist(c);
-  }, +process.env.REMINDER_MS || 30 * 60_000).unref();
+  }, reminderMs).unref();
 }
 
 function startConversation(c, now = Date.now()) {
@@ -185,7 +187,7 @@ async function startQueued(c) {
       return [];
     }
     if (shipment.opted_out === true
-      || (process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash))) {
+      || (optOutScope() === 'customer' && optedOut.has(hash))) {
       c.state = 'optout';
       c.optoutBeforeContact = true;
       log(c, 'optout_before_contact', {
@@ -208,7 +210,7 @@ async function startQueued(c) {
 
 async function advanceQueue(hash) {
   const customerConversations = [...conversations.values()].filter(c => isSameCustomer(c, hash));
-  if (process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash)) {
+  if (optOutScope() === 'customer' && optedOut.has(hash)) {
     for (const queued of customerConversations.filter(c => c.state === 'queued')) {
       clearTimeout(queued.timer);
       queued.timer = null;
@@ -250,7 +252,7 @@ async function writeTmsOptOut(c) {
 
 async function optOut(c) {
   const hash = customerHash(c);
-  const customerScope = process.env.OPTOUT_SCOPE === 'customer';
+  const customerScope = optOutScope() === 'customer';
   if (customerScope) {
     optedOut.add(hash);
     saveOptOutHash(hash);
@@ -278,10 +280,10 @@ async function optOut(c) {
   for (const conversation of [c, ...affected]) await writeTmsOptOut(conversation);
 }
 
-export async function start(awb, key) {
+export async function start(awb, key, now = Date.now()) {
   const ndr = await new TMS(key).ndr(awb);
   if (!ndr) throw Object.assign(new Error('NDR not found'), { status: 404 });
-  return startNdr(ndr, key, Date.now(), true);
+  return startNdr(ndr, key, now, true);
 }
 export async function startNdr(ndr, key, now = Date.now(), forceStart = false) {
   if (!ndr?.ndr_id || !ndr?.awb || !ndr?.customer) {
@@ -292,7 +294,7 @@ export async function startNdr(ndr, key, now = Date.now(), forceStart = false) {
     const existing = conversations.get(existingId);
     if (forceStart && existing?.state === 'queued') {
       const hash = customerHash(existing);
-      if (process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash)) {
+      if (optOutScope() === 'customer' && optedOut.has(hash)) {
         existing.state = 'optout';
         existing.optoutBeforeContact = true;
         log(existing, 'optout', { trigger: 'customer opt-out record' });
@@ -306,7 +308,7 @@ export async function startNdr(ndr, key, now = Date.now(), forceStart = false) {
   const tms = new TMS(key);
   const shipment = await tms.shipment(ndr.awb);
   const hash = optOutHash(key, ndr.customer.phone);
-  const customerBlocked = process.env.OPTOUT_SCOPE === 'customer' && optedOut.has(hash);
+  const customerBlocked = optOutScope() === 'customer' && optedOut.has(hash);
   const isOptedOut = shipment.opted_out === true || customerBlocked;
   const queuedBehind = !forceStart && !isOptedOut && [...conversations.values()].some(c =>
     isSameCustomer(c, hash) && (activeStates.has(c.state) || c.state === 'queued')

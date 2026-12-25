@@ -1,15 +1,77 @@
-# Dellivery NDR rescue (core)
+# Dellivery NDR rescue
 
-Install dependencies with `npm install`. For development, run the API in one terminal with `EVAL_HOOKS=1 npm start` and Vite in another with `npm run dev`; Vite proxies API requests to port 3000.
+The app provides a customer chat demo and an operations console backed by an
+Express API and a persistent SQLite database.
 
-For production, run `npm run build` and then start the Express server with `npm start`. The server serves the built React frontend from `dist/`.
-Env: PORT, TMS_URL, TMS_API_KEY, REMINDER_MS, DB_PATH (defaults to `data/rescue.sqlite`).
-`OPTOUT_SCOPE` defaults to `shipment`; STOP always posts an opt-out for the current AWB, and `customer` additionally opts out other active/queued AWBs for the same tenant and phone and blocks future NDRs for that customer. New NDRs for a customer with an open or human-owned conversation are queued; they start when that conversation reaches done, closed, handoff, or optout. The eval start endpoint deliberately bypasses sequencing so evaluations start immediately. See [docs/discovery.md](docs/discovery.md) for the behavior and operational details.
-Conversations, timeline events, hashed opt-outs and TMS idempotency keys are stored in SQLite.
-With `TMS_API_KEY` set, open NDRs are polled every 60 seconds; `POST /webhook` accepts `ndr.created` events.
-The ops API is under `/api/ops`; `rescued_percent` is resolved conversations divided by contacted conversations. Open conversations needing attention (two misses, a stale reminder without a customer reply, or a failed latest TMS write) sort first and can be filtered in the console.
-React/Vite pages: `/` is the chat demo (requires `EVAL_HOOKS=1`), including `POST /api/dev/ndr` to create a sandbox shipment with the provided TMS API key; `/ops.html` is the live operations console.
-With `EVAL_HOOKS=1`, ops detail includes an “Open as customer” link to `/?conversation=<id>`; unknown IDs return to the setup form.
-Run `npm run eval -- /path/to/sample_conversations.jsonl` for the 300-record local TMS evaluation.
-Run `npm test` for the agent safety and idempotency tests.
-Agent replies use fixed templates in `src/text.js`; no customer text is sent to an LLM or written to timeline logs.
+## Run locally
+
+Use Node.js 20 or newer. Install the server dependencies and start the server:
+
+```sh
+npm install
+cp .env.example .env
+npm start
+```
+
+For frontend development, run `npm run dev` in another terminal. Vite proxies
+`/api` and `/webhook` to the server. Set `EVAL_HOOKS=1` to enable the chat demo
+and evaluation endpoints. The eval start endpoint accepts a TMS key per request;
+it does not require a server-side key.
+
+Run the tests and the 300-conversation evaluation with:
+
+```sh
+npm test
+npm run eval -- sample_conversations.jsonl
+```
+
+## Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `3000` | HTTP listener port |
+| `NODE_ENV` | runtime-dependent | Set to `production` to serve built frontend assets |
+| `DB_PATH` | `data/rescue.sqlite` | SQLite file path; its parent directory is created on startup |
+| `TMS_URL` | `https://d2fx6o52qv8n2b.cloudfront.net` | TMS API base URL |
+| `TMS_API_KEY` | unset | Enables TMS polling and webhook intake when configured |
+| `EVAL_HOOKS` | unset (disabled) | Set to `1` to enable development and evaluation endpoints |
+| `OPTOUT_SCOPE` | `shipment` | `shipment` or `customer` STOP scope |
+| `REMINDER_MS` | `1800000` | Delay before a reminder |
+| `POLL_INTERVAL_MS` | `60000` | Delay between TMS intake polls |
+| `NODE_VERSION` | — | Render runtime version; set to `20` in Render configuration |
+| `VITE_API_TARGET` | `http://127.0.0.1:3000` | Vite development proxy target |
+
+The SQLite database uses WAL mode. Conversations, messages, timeline events,
+hashed opt-outs and TMS idempotency keys are reloaded or retained in the
+database across restarts.
+
+## Deploy on Render
+
+Create a Render Blueprint from `render.yaml`. It builds both frontend pages,
+starts the Express service, checks `/health`, and mounts a 1 GB persistent disk
+at `/var/data`. Configure `TMS_API_KEY` in the Render dashboard if polling or
+webhook intake is required. Do not enable polling without a key.
+
+After deployment, smoke-test the public service (replace the URL):
+
+```sh
+curl -fsS https://YOUR-SERVICE.onrender.com/health
+curl -fsS https://YOUR-SERVICE.onrender.com/
+curl -fsS https://YOUR-SERVICE.onrender.com/ops.html
+```
+
+The health response is `{"ok":true}`. Both frontend entry pages are served from
+`frontend/dist`; all unknown `/api/*` requests return JSON 404 responses.
+
+## Application behavior
+
+`OPTOUT_SCOPE=shipment` applies STOP to the current shipment; `customer`
+additionally opts out other open, human-owned, handed-off or queued
+conversations for that tenant and phone, and blocks future NDRs for that
+customer. See [docs/discovery.md](docs/discovery.md) for sequencing, customer
+preview and ops attention behavior.
+
+With `TMS_API_KEY` set, open NDRs are polled at `POLL_INTERVAL_MS`; `POST
+/webhook` accepts `ndr.created` events. The ops API is under `/api/ops`.
+Conversation replies use fixed templates in `src/text.js`; customer text is not
+sent to an LLM or written to timeline logs.

@@ -10,8 +10,9 @@ import { TMS } from './tms.js';
 import { getLastIdempotencyWrite } from './store.js';
 import { needsAttention } from './ops.js';
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json());
-app.use(express.static(resolve(fileURLToPath(new URL('..', import.meta.url)), 'dist')));
+const frontendDist = resolve(fileURLToPath(new URL('..', import.meta.url)), 'frontend', 'dist');
 const wrap = fn => (req, res) => fn(req, res).catch(e => {
   logError('request failed', e);
   res.status(e.status === 404 ? 404 : 502).json({ error: 'request failed' });
@@ -167,7 +168,8 @@ app.post('/webhook', wrap(async (req, res) => {
   const ndr = req.body?.ndr || req.body?.data?.ndr || req.body?.data || req.body;
   res.status(202).json(await startNdr(ndr, process.env.TMS_API_KEY));
 }));
-if (process.env.TMS_API_KEY) startPolling(process.env.TMS_API_KEY);
+app.get('/health', (req, res) => res.json({ ok: true }));
+app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   logError('request failed', error);
@@ -176,4 +178,13 @@ app.use((error, req, res, next) => {
     : 500;
   res.status(status).json({ error: 'request failed' });
 });
+if (process.env.NODE_ENV === 'production') app.use(express.static(frontendDist));
+
+process.on('unhandledRejection', error => logError('unhandled rejection', error));
+process.on('uncaughtException', error => {
+  logError('uncaught exception', error);
+  process.exit(1);
+});
+
+if (process.env.TMS_API_KEY) startPolling(process.env.TMS_API_KEY);
 app.listen(process.env.PORT || 3000, () => console.log('listening'));

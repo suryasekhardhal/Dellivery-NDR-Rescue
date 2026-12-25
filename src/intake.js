@@ -22,7 +22,8 @@ export function startPolling(key) {
     }
   };
   void poll();
-  const timer = setInterval(poll, 60_000);
+  const pollIntervalMs = Number(process.env.POLL_INTERVAL_MS) || 60_000;
+  const timer = setInterval(poll, pollIntervalMs);
   timer.unref();
   return () => clearInterval(timer);
 }

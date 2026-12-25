@@ -1,6 +1,7 @@
 # Dependencies
 node_modules/
 vendor/
+data/
 
 # Build output
 dist/
@@ -28,9 +29,11 @@ pids/
 *.seed
 
 # Local databases and uploads
-*.sqlite
-*.sqlite3
+*.sqlite*
 uploads/
+
+# Frontend build output
+frontend/dist/
 
 # OS and editor files
 .DS_Store
