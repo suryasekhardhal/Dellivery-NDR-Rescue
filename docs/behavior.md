@@ -34,6 +34,21 @@ The eval start path intentionally bypasses the queue, including when its AWB
 already has a queued conversation. This preserves immediate, deterministic
 evaluation behavior.
 
+## Takeover and resolution
+
+Taking over stores the conversation's current state. Handback restores that
+state, including `done`, `closed`, and `handoff`; an opt-out cannot be handed
+back. A successful business write or a polite `closed` turn counts as resolved,
+independent of a later takeover or handback.
+
+## Address collection
+
+Address corrections retain the line, landmark, and pincode across customer
+replies. The agent asks only for missing fields and validates the pincode before
+proposing the complete address. A rejected pincode is retained in the reply so
+the customer knows which value needs replacing. Two rejected pincodes or two
+unclear replies in a row send the conversation to the team.
+
 ## Ops attention and customer preview
 
 The ops inbox flags open conversations that have at least two misses, have not

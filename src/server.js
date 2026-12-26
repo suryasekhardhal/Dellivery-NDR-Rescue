@@ -7,9 +7,11 @@ import {
 import { startPolling } from './intake.js';
 import { logError } from './safety.js';
 import { TMS } from './tms.js';
-import { getLastIdempotencyWrite, loadConversationCosts } from './store.js';
+import {
+  getLastIdempotencyWrite, loadConversationCosts, loadSuccessfulBusinessWriteNdrIds
+} from './store.js';
 import { needsAttention } from './ops.js';
-import { operationalCostMetrics } from './metrics.js';
+import { isResolvedConversation, operationalCostMetrics } from './metrics.js';
 import { brandConfigs, getBrandConfig } from './brands.js';
 const app = express();
 app.set('trust proxy', 1);
@@ -121,8 +123,9 @@ app.get('/api/ops/metrics', (req, res) => {
     c.timeline.some(event => event.type === 'started')
   );
   const contacted = contactedConversations.length;
+  const successfulBusinessWrites = new Set(loadSuccessfulBusinessWriteNdrIds());
   const resolved = contactedConversations.filter(c =>
-    ['done', 'closed', 'optout'].includes(c.state)
+    isResolvedConversation(c, successfulBusinessWrites.has(c.ndr.ndr_id))
   ).length;
   const times = contactedConversations.map(resolutionTime).filter(time => time !== null);
   const costs = operationalCostMetrics(all, loadConversationCosts());

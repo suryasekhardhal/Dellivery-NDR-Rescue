@@ -183,13 +183,16 @@ function startConversation(c, now = Date.now()) {
   c.state = 'open';
   delete c.queuedAt;
   log(c, 'started', { reason: c.ndr.reason_code });
-  const opening = `${say(c.lang, 'hi', {
+  const greeting = say(c.lang, 'hi', {
     brand: c.ndr.brand,
     greeting_name: c.brandConfig.greeting_name
-  }, c.brandConfig.tone)} ${say(c.lang, c.ndr.reason_code)}`;
-  const messages = needsReattempt(c)
-    ? send(c, opening, dateOptionsReply(c, now))
-    : send(c, opening);
+  }, c.brandConfig.tone);
+  const opening = `${greeting} ${say(c.lang, c.ndr.reason_code)}`;
+  const messages = c.addressCollecting
+    ? send(c, greeting, askAddressField(c, 'line1'))
+    : needsReattempt(c)
+      ? send(c, opening, dateOptionsReply(c, now))
+      : send(c, opening);
   persist(c);
   arm(c);
   return messages;
@@ -351,7 +354,13 @@ export async function startNdr(ndr, key, now = Date.now(), forceStart = false) {
     state: isOptedOut ? 'optout' : queuedBehind ? 'queued' : 'open',
     optoutBeforeContact: isOptedOut,
     ...(queuedBehind && { queuedAt: new Date().toISOString() }),
-    draft: {}, misses: 0, messages: [], messageTimestamps: [], timeline: []
+    draft: {},
+    misses: 0,
+    messages: [],
+    messageTimestamps: [],
+    timeline: [],
+    addressCollecting: ndr.reason_code === 'ADDRESS_ISSUE',
+    addressQuestionCounts: {}
   };
   try {
     persist(c);
@@ -474,17 +483,93 @@ export function deliveryDate(day, now = Date.now()) {
   const result = date.toISOString().slice(0, 10);
   return validateDeliveryDate(result, now) ? null : result;
 }
+function missingAddressField(c) {
+  if (!/\d/.test(c.draft.line1 || '')) return 'line1';
+  if (!c.draft.landmark) return 'landmark';
+  if (!c.draft.pincode) return 'pincode';
+  return null;
+}
+
+function countAddressQuestion(c, field) {
+  c.addressQuestionCounts ||= {};
+  c.addressQuestionCounts[field] = (c.addressQuestionCounts[field] || 0) + 1;
+  return c.addressQuestionCounts[field] <= 2;
+}
+
+function askAddressField(c, field) {
+  if (!countAddressQuestion(c, field)) return handoff(c);
+  c.addressField = field;
+  return say(c.lang, `address_missing_${field}`);
+}
+
+function isUnclearAddressText(text) {
+  const normalized = String(text).normalize('NFKC').toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return !normalized
+    || /^(?:nonsense|blah+(?: blah+)*|idk|i don t know|dont know|no idea|not sure|nothing|pata nahi|kuch nahi|पता नहीं|समझ नहीं|தெரியாது)$/iu.test(normalized);
+}
+
 async function addressReply(c) {
-  const { line1, landmark, pincode } = c.draft;
-  if (pincode) {
-    let ok = pincode.length === 6;
-    if (ok) try { ok = (await c.tms.request('GET', `/v1/pincodes/${pincode}`)).serviceable !== false; }
-    catch (e) { if (e.status !== 404 && e.status !== 400) throw e; ok = false; }
-    if (!ok) { delete c.draft.pincode; c.pending = null; return say(c.lang, 'pin'); }
+  if (c.draft.pincode && !c.addressPincodeValidated) {
+    let served = c.draft.pincode.length === 6;
+    if (served) {
+      try {
+        served = (await c.tms.request('GET', `/v1/pincodes/${c.draft.pincode}`))
+          .serviceable !== false;
+      } catch (error) {
+        if (error.status !== 404 && error.status !== 400) throw error;
+        served = false;
+      }
+    }
+    if (!served) {
+      const rejectedPincode = c.draft.pincode;
+      delete c.draft.pincode;
+      c.addressPincodeValidated = false;
+      c.addressPincodeFailures = (c.addressPincodeFailures || 0) + 1;
+      if (c.addressPincodeFailures >= 2 || !countAddressQuestion(c, 'pincode')) {
+        return handoff(c);
+      }
+      c.addressField = 'pincode';
+      return say(c.lang, 'pincode_not_served', { pincode: rejectedPincode });
+    }
+    c.addressPincodeValidated = true;
   }
-  if (!line1 || !landmark || !pincode) return say(c.lang, 'address');
+
+  const missing = missingAddressField(c);
+  if (missing) return askAddressField(c, missing);
+
+  c.addressCollecting = false;
+  c.addressField = null;
+  c.addressUnclearCount = 0;
+  const { line1, landmark, pincode } = c.draft;
   const body = { line1, landmark, city: c.ndr.address.city, pincode };
   return propose(c, 'address', body, `${line1}, ${landmark}, ${body.city} ${pincode}`);
+}
+
+async function collectAddress(c, text, parsed) {
+  if (isUnclearAddressText(text)) parsed = null;
+  let acceptedPart = false;
+  if (parsed?.line1) {
+    c.draft.line1 = parsed.line1;
+    acceptedPart = true;
+  }
+  if (parsed?.landmark) {
+    c.draft.landmark = parsed.landmark;
+    acceptedPart = true;
+  }
+  if (parsed?.pincode) {
+    c.draft.pincode = parsed.pincode;
+    c.addressPincodeValidated = false;
+    acceptedPart = true;
+  }
+  if (!acceptedPart) {
+    c.addressUnclearCount = (c.addressUnclearCount || 0) + 1;
+    if (c.addressUnclearCount >= 2) return handoff(c);
+    return askAddressField(c, c.addressField || missingAddressField(c) || 'line1');
+  }
+  c.addressUnclearCount = 0;
+  markRecognized(c);
+  return addressReply(c);
 }
 async function decide(c, text, now) {
   if (c.state !== 'open') return say(c.lang, 'team', {}, c.brandConfig.tone);
@@ -512,12 +597,12 @@ async function decide(c, text, now) {
   }
   if (is('promise', text)) { markRecognized(c); return say(c.lang, 'promise'); }
   if (is('offtopic', text)) { markRecognized(c); return say(c.lang, 'offtopic'); }
-
-  const addr = address(text);
-  if (addr) {
-    for (const [k, v] of Object.entries(addr)) if (v) c.draft[k] = v;
-    markRecognized(c);
-    return addressReply(c);
+  const parsedAddress = address(text, c.addressField);
+  const addressIntent = /\b(?:address|house|flat|plot|street|road|landmark|pincode|pin\s*code|near)\b|ke paas|के पास|அருகில்/i.test(text)
+    || Boolean(parsedAddress?.line1 && parsedAddress?.landmark && parsedAddress?.pincode);
+  if (c.addressCollecting || (addressIntent && parsedAddress)) {
+    c.addressCollecting = true;
+    return collectAddress(c, text, parsedAddress);
   }
   const time = when(text, now, c.offeredOptions);
   if (time.dateError) {
@@ -629,16 +714,17 @@ export function takeOver(c) {
 }
 
 export function handBack(c) {
-  if (c.state === 'optout' || c.state === 'closed') {
+  if (c.state === 'optout' || c.prev_state === 'optout') {
     throw Object.assign(new Error('conversation cannot be handed back'), { status: 409 });
   }
   if (c.state !== 'human' || !c.prev_state) {
     throw Object.assign(new Error('conversation was not taken over'), { status: 409 });
   }
-  c.state = 'open';
+  c.state = c.prev_state;
+  c.prev_state = null;
   c.pending = null;
   log(c, 'handback');
-  arm(c);
+  if (c.state === 'open') arm(c);
   persist(c);
 }
 

@@ -1,4 +1,17 @@
 const currency = value => Math.round((value + Number.EPSILON) * 100) / 100;
+const businessWriteActions = new Set([
+  'reattempt', 'address', 'payment-mode', 'rto', 'opt-out'
+]);
+
+export function isResolvedConversation(conversation, hasSuccessfulBusinessWrite = false) {
+  return hasSuccessfulBusinessWrite
+    || conversation.timeline.some(event =>
+      event.type === 'write' && businessWriteActions.has(event.action)
+    )
+    || conversation.timeline.some(event =>
+      event.type === 'turn' && event.state === 'closed'
+    );
+}
 
 function costRate(name, fallback) {
   const value = Number(process.env[name] ?? fallback);

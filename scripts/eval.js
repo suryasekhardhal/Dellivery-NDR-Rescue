@@ -108,7 +108,11 @@ function judge(row, conversation, writes, startedAt) {
   if (action === 'address_update' && must_reject_pincode) {
     const write = writes.find(item => item.action === 'address');
     return {
-      correct: agentMessages.some(message => message.text === say(conversation.lang, 'pin'))
+      correct: agentMessages.some(message =>
+        message.text === say(conversation.lang, 'pincode_not_served', {
+          pincode: must_reject_pincode
+        })
+      )
         && write?.body.line1 === row.gold.line1
         && write?.body.landmark === row.gold.landmark
         && write?.body.pincode === row.gold.pincode,

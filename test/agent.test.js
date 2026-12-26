@@ -24,6 +24,7 @@ const appliedKeys = new Set();
 const writeAttempts = new Map();
 const sandboxRequests = [];
 const optedOutShipments = new Set();
+const unserviceablePincodes = new Set();
 const ndrsByAwb = new Map();
 const optOutWrites = [];
 let originalOptOutScope;
@@ -90,7 +91,9 @@ before(async () => {
       return;
     }
     if (req.method === 'GET' && url.pathname.startsWith('/v1/pincodes/')) {
-      res.writeHead(200, { 'content-type': 'application/json' }).end('{"serviceable":true}');
+      const pincode = url.pathname.slice('/v1/pincodes/'.length);
+      res.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ serviceable: !unserviceablePincodes.has(pincode) }));
       return;
     }
     res.writeHead(404).end();
@@ -279,7 +282,9 @@ test('exposes chat history with timestamps and only public message fields', asyn
   agent.humanReply(conversation, 'Dellivery team here');
 
   const messages = agent.conversationMessages(conversation);
-  assert.deepEqual(messages.map(message => message.from), ['agent', 'customer', 'agent', 'human']);
+  assert.deepEqual(messages.map(message => message.from), [
+    'agent', 'agent', 'customer', 'agent', 'human'
+  ]);
   for (const message of messages) {
     assert.deepEqual(Object.keys(message).sort(), ['at', 'from', 'text']);
     assert.ok(Number.isFinite(Date.parse(message.at)));
@@ -295,11 +300,42 @@ test('hands a conversation back to the agent and restarts its reminder', async (
 
   agent.handBack(conversation);
 
-  assert.equal(conversation.prev_state, 'open');
+  assert.equal(conversation.prev_state, null);
   assert.equal(conversation.state, 'open');
   assert.equal(conversation.pending, null);
   assert.notEqual(conversation.timer, humanTimer);
   assert.equal(conversation.timeline.at(-1).type, 'handback');
+});
+
+test('handback restores done and keeps the successful rescue resolved', async () => {
+  const conversation = await startReattempt();
+  await agent.receive(conversation, 'tomorrow morning', dec23);
+  await agent.receive(conversation, 'yes', dec23);
+  assert.equal(conversation.state, 'done');
+
+  agent.takeOver(conversation);
+  assert.equal(conversation.prev_state, 'done');
+  agent.handBack(conversation);
+
+  assert.equal(conversation.state, 'done');
+  assert.equal(metrics.isResolvedConversation(conversation), true);
+  assert.equal(metrics.operationalCostMetrics(
+    [conversation], [costsFor(conversation)]
+  ).rescued, 1);
+});
+
+test('handback does not reopen closed or handed-off conversations', async () => {
+  for (const previousState of ['closed', 'handoff']) {
+    const { conversation_id } = await startTestNdr(createNdr());
+    const conversation = agent.conversations.get(conversation_id);
+    conversation.state = previousState;
+
+    agent.takeOver(conversation);
+    assert.equal(conversation.prev_state, previousState);
+    agent.handBack(conversation);
+
+    assert.equal(conversation.state, previousState);
+  }
 });
 
 test('refuses handback when not taken over, opted out, or closed', async () => {
@@ -354,8 +390,8 @@ test('counts agent, reminder, and human outbound messages in per-conversation co
 
   try {
     const getMetrics = () => metrics.operationalCostMetrics([conversation], [costsFor(conversation)]);
-    assert.equal(costsFor(conversation).outbound_messages, 1);
-    assert.equal(getMetrics().total_cost_inr, 1);
+    assert.equal(costsFor(conversation).outbound_messages, 2);
+    assert.equal(getMetrics().total_cost_inr, 2);
     agent.takeOver(conversation);
     const originalSetTimeout = globalThis.setTimeout;
     let reminderCallback;
@@ -370,13 +406,13 @@ test('counts agent, reminder, and human outbound messages in per-conversation co
     }
     reminderCallback();
     assert.equal(conversation.timeline.at(-1).type, 'reminder');
-    assert.equal(costsFor(conversation).outbound_messages, 2);
-    assert.equal(getMetrics().total_cost_inr, 2);
+    assert.equal(costsFor(conversation).outbound_messages, 3);
+    assert.equal(getMetrics().total_cost_inr, 3);
 
     agent.takeOver(conversation);
     agent.humanReply(conversation, 'A team member here');
-    assert.equal(costsFor(conversation).outbound_messages, 3);
-    assert.equal(getMetrics().total_cost_inr, 3);
+    assert.equal(costsFor(conversation).outbound_messages, 4);
+    assert.equal(getMetrics().total_cost_inr, 4);
   } finally {
     clearTimeout(conversation.timer);
     for (const [key, value] of [
@@ -722,9 +758,85 @@ test('rejects a five-digit pincode without writing an address', async () => {
   const conversation = agent.conversations.get(conversation_id);
   const writeCount = writes.length;
   const reply = await agent.receive(conversation, 'Full address: Flat 12, Main Road, near SBI ATM, pincode 12345');
-  assert.equal(reply[0].text, say('en', 'pin'));
+  assert.equal(reply[0].text, say('en', 'pincode_not_served', { pincode: '12345' }));
   assert.equal(writes.length, writeCount);
 });
+
+async function startAddressConversation(lang = 'en') {
+  const ndr = createNdr({ reason_code: 'ADDRESS_ISSUE' });
+  ndr.customer.preferred_language = lang;
+  return agent.conversations.get((await startTestNdr(ndr)).conversation_id);
+}
+
+for (const lang of ['en', 'hinglish']) {
+  test(`${lang} address flow confirms a comma-separated address`, async () => {
+    const conversation = await startAddressConversation(lang);
+    const reply = await agent.receive(conversation, 'b-17/92,ghoshpara,400029');
+
+    assert.equal(conversation.pending.action, 'address');
+    assert.deepEqual(conversation.pending.body, {
+      line1: 'b-17/92',
+      landmark: 'ghoshpara',
+      city: 'Pune',
+      pincode: '400029'
+    });
+    assert.match(reply[0].text, /confirm|पुष्टि|உறுதிப்படுத்த|pushti/i);
+  });
+
+  test(`${lang} address collection keeps parts across three turns`, async () => {
+    const conversation = await startAddressConversation(lang);
+
+    const lineReply = await agent.receive(conversation, 'B-17/92');
+    assert.equal(lineReply[0].text, say(lang, 'address_missing_landmark'));
+    assert.equal(conversation.draft.line1, 'B-17/92');
+
+    const landmarkReply = await agent.receive(conversation, 'Ghoshpara');
+    assert.equal(landmarkReply[0].text, say(lang, 'address_missing_pincode'));
+    assert.equal(conversation.draft.landmark, 'Ghoshpara');
+
+    const pinReply = await agent.receive(conversation, '400029');
+    assert.equal(conversation.pending.action, 'address');
+    assert.equal(conversation.pending.body.line1, 'B-17/92');
+    assert.equal(conversation.pending.body.landmark, 'Ghoshpara');
+    assert.equal(conversation.pending.body.pincode, '400029');
+    assert.match(pinReply[0].text, /confirm|पुष्टि|உறுதிப்படுத்த|pushti/i);
+  });
+
+  test(`${lang} address flow hands off after two unserved pincodes`, async () => {
+    const conversation = await startAddressConversation(lang);
+    unserviceablePincodes.add('400001');
+    unserviceablePincodes.add('400002');
+    try {
+      const first = await agent.receive(conversation, 'B-17/92, Ghoshpara, 400001');
+      assert.equal(first[0].text, say(lang, 'pincode_not_served', { pincode: '400001' }));
+      assert.equal(conversation.draft.line1, 'B-17/92');
+      assert.equal(conversation.draft.landmark, 'Ghoshpara');
+
+      const second = await agent.receive(conversation, '400002');
+      assert.equal(conversation.state, 'handoff');
+      assert.equal(second[0].text, say(lang, 'team', {}, conversation.brandConfig.tone));
+    } finally {
+      unserviceablePincodes.delete('400001');
+      unserviceablePincodes.delete('400002');
+    }
+  });
+
+  test(`${lang} address flow hands off after two unclear replies`, async () => {
+    const conversation = await startAddressConversation(lang);
+    const first = await agent.receive(conversation, 'nonsense');
+    assert.equal(first[0].text, say(lang, 'address_missing_line1'));
+
+    const second = await agent.receive(conversation, 'nonsense');
+    assert.equal(conversation.state, 'handoff');
+    assert.equal(second[0].text, say(lang, 'team', {}, conversation.brandConfig.tone));
+    assert.equal(
+      conversation.messages.filter(message =>
+        message.text === say(lang, 'address_missing_line1')
+      ).length,
+      2
+    );
+  });
+}
 
 test('STOP cascades to other shipments in customer scope', async () => {
   await withOptOutScope('customer', async () => {

@@ -234,3 +234,12 @@ export function getLastIdempotencyWrite(ndrId) {
     LIMIT 1
   `).get(String(ndrId)) || null;
 }
+
+export function loadSuccessfulBusinessWriteNdrIds() {
+  return db.prepare(`
+    SELECT DISTINCT ndr_id
+    FROM idempotency_keys
+    WHERE status = 'succeeded'
+      AND action IN ('reattempt', 'address', 'payment-mode', 'rto', 'opt-out')
+  `).pluck().all();
+}

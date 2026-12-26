@@ -320,14 +320,64 @@ export function when(text, now = Date.now(), offeredOptions = []) {
   };
 }
 
-export function address(t) {
-  const pincode = t.match(/(?<!\d)\d{5,7}(?!\d)/)?.[0];
-  if (!pincode) return null;
-  const body = t.replace(/^.*?(It is |Full address:|[.।]\s+(?=Flat|House|Plot|B-|\d))/i, '')
-    .replace(/,?\s*(pin ?code|pin|पिनकोड|பின்கோடு)?\s*[:-]?\s*(?<!\d)\d{5,7}(?!\d).*$/i, '');
-  const parts = body.split(',').map(s => s.trim()).filter(Boolean);
-  const mark = /^(near|landmark)\s+|\s*(ke paas|के पास|அருகில்)$/i;
-  const landmark = parts.find(p => mark.test(p))?.replace(mark, '');
-  const line1 = parts.filter(p => !mark.test(p)).join(', ');
-  return { pincode, landmark, line1: /\d/.test(line1) ? line1 : undefined };
+export function address(text, expectedField) {
+  const input = String(text || '').trim();
+  if (expectedField === 'pincode') {
+    const pincode = [...input.matchAll(/(?<!\d)\d{1,8}(?!\d)/g)].at(-1)?.[0];
+    return pincode ? { pincode } : null;
+  }
+
+  const pincodeMatch = [...input.matchAll(/(?<!\d)\d{1,8}(?!\d)/g)]
+    .filter(match => /^[\s.,;!?]*$/.test(input.slice(match.index + match[0].length))
+      && (match[0].length >= 5
+        || /(?:pincode|pin ?code|pin|पिनकोड|பின்கோடு)\s*[:-]?\s*$/i.test(input.slice(0, match.index))))
+    .at(-1);
+  if (expectedField && expectedField !== 'pincode' && !pincodeMatch) {
+    const value = expectedField === 'landmark'
+        ? input.replace(/^(?:near|landmark|ke paas)\s*/i, '').trim()
+        : input;
+    if (expectedField === 'landmark' && value) return { landmark: value };
+    if (expectedField === 'line1' && /\d/.test(value)) return { line1: value };
+    return null;
+  }
+  const pincode = pincodeMatch?.[0];
+  let body = input;
+  if (pincodeMatch) {
+    const start = pincodeMatch.index;
+    body = `${body.slice(0, start)}${body.slice(start + pincode.length)}`;
+  }
+  body = body
+    .replace(/^.*?(It is |Full address:|[.।]\s+(?=Flat|House|Plot|B-|\d))/i, '')
+    .replace(/,?\s*(pin ?code|pin|पिनकोड|பின்கோடு)\s*[:-]?\s*$/i, '')
+    .trim();
+
+  const cleanAddressPart = value => value.trim().replace(/^[,;]+|[,;]+$/g, '').trim();
+  const prefixLandmarkMarker = /\b(?:near|landmark)\b\s*/iu.exec(body);
+  const suffixLandmarkMarker = /\s*(?:\bke paas\b|के पास|அருகில்)/iu.exec(body);
+  let lineText;
+  let landmarkText;
+  if (suffixLandmarkMarker) {
+    const addressBeforeMarker = body.slice(0, suffixLandmarkMarker.index).trim();
+    const lastSeparator = addressBeforeMarker.lastIndexOf(',');
+    if (lastSeparator >= 0) {
+      lineText = cleanAddressPart(addressBeforeMarker.slice(0, lastSeparator));
+      landmarkText = cleanAddressPart(addressBeforeMarker.slice(lastSeparator + 1));
+    } else {
+      lineText = cleanAddressPart(addressBeforeMarker);
+    }
+  } else if (prefixLandmarkMarker) {
+    lineText = cleanAddressPart(body.slice(0, prefixLandmarkMarker.index));
+    landmarkText = cleanAddressPart(body.slice(prefixLandmarkMarker.index + prefixLandmarkMarker[0].length));
+  } else {
+    const parts = body.split(',').map(part => part.trim()).filter(Boolean);
+    if (expectedField === 'landmark' && parts.length === 1) {
+      landmarkText = parts[0];
+    } else {
+      lineText = parts[0];
+      landmarkText = parts.slice(1).join(', ');
+    }
+  }
+  const line1 = /\d/.test(lineText || '') ? lineText : undefined;
+  const landmark = landmarkText || undefined;
+  return line1 || landmark || pincode ? { line1, landmark, pincode } : null;
 }
