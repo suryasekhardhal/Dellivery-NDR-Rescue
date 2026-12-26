@@ -11,10 +11,13 @@ import { needsAttention } from '../src/ops.js';
 
 let agent;
 let db;
+let store;
+let metrics;
 let server;
 let directory;
 let sequence = 0;
 let loseNextWrite = false;
+let failNextWrite = false;
 const writes = [];
 const appliedKeys = new Set();
 const writeAttempts = new Map();
@@ -63,6 +66,11 @@ before(async () => {
       writeAttempts.set(key, (writeAttempts.get(key) || 0) + 1);
       const awb = url.pathname.split('/')[3];
       const action = url.pathname.split('/')[4];
+      if (failNextWrite) {
+        failNextWrite = false;
+        res.writeHead(400, { 'content-type': 'application/json' }).end('{}');
+        return;
+      }
       if (action === 'opt-out') optOutWrites.push({ awb, key });
       if (!appliedKeys.has(key)) {
         appliedKeys.add(key);
@@ -89,8 +97,10 @@ before(async () => {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   process.env.TMS_URL = `http://127.0.0.1:${server.address().port}`;
   agent = await import('../src/agent.js');
+  store = await import('../src/store.js');
+  metrics = await import('../src/metrics.js');
   ({ TMS } = await import('../src/tms.js'));
-  ({ db } = await import('../src/store.js'));
+  ({ db } = store);
 });
 
 after(async () => {
@@ -125,6 +135,10 @@ function createNdr(overrides = {}) {
 
 function startTestNdr(ndr, now = Date.now()) {
   return agent.startNdr(ndr, `test-key-${ndr.ndr_id}`, now);
+}
+
+function costsFor(conversation) {
+  return store.loadConversationCosts().find(row => row.conversation_id === conversation.id);
 }
 
 test('marks open conversations needing attention and clears the reminder flag after a reply', () => {
@@ -244,7 +258,70 @@ test('keeps the agent silent while a human has taken over', async () => {
   assert.equal(conversation.messages.filter(message => message.from === 'agent').length, agentMessages);
 });
 
+test('counts agent, reminder, and human outbound messages in per-conversation costs', async () => {
+  const previousRates = [
+    process.env.COST_PER_MESSAGE_INR,
+    process.env.COST_PER_MODEL_CALL_INR,
+    process.env.COST_PER_TMS_WRITE_INR
+  ];
+  process.env.COST_PER_MESSAGE_INR = '1';
+  process.env.COST_PER_MODEL_CALL_INR = '0';
+  process.env.COST_PER_TMS_WRITE_INR = '0';
+  const { conversation_id } = await startTestNdr(createNdr({ reason_code: 'ADDRESS_ISSUE' }));
+  const conversation = agent.conversations.get(conversation_id);
+
+  try {
+    const getMetrics = () => metrics.operationalCostMetrics([conversation], [costsFor(conversation)]);
+    assert.equal(costsFor(conversation).outbound_messages, 1);
+    assert.equal(getMetrics().total_cost_inr, 1);
+    agent.takeOver(conversation);
+    const originalSetTimeout = globalThis.setTimeout;
+    let reminderCallback;
+    try {
+      globalThis.setTimeout = (callback, _delay, ...args) => {
+        reminderCallback = () => callback(...args);
+        return { unref() {} };
+      };
+      agent.handBack(conversation);
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+    reminderCallback();
+    assert.equal(conversation.timeline.at(-1).type, 'reminder');
+    assert.equal(costsFor(conversation).outbound_messages, 2);
+    assert.equal(getMetrics().total_cost_inr, 2);
+
+    agent.takeOver(conversation);
+    agent.humanReply(conversation, 'A team member here');
+    assert.equal(costsFor(conversation).outbound_messages, 3);
+    assert.equal(getMetrics().total_cost_inr, 3);
+  } finally {
+    clearTimeout(conversation.timer);
+    for (const [key, value] of [
+      ['COST_PER_MESSAGE_INR', previousRates[0]],
+      ['COST_PER_MODEL_CALL_INR', previousRates[1]],
+      ['COST_PER_TMS_WRITE_INR', previousRates[2]]
+    ]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('retries a lost reattempt response with one idempotent write', async () => {
+  const previousRates = [
+    process.env.COST_PER_MESSAGE_INR,
+    process.env.COST_PER_MODEL_CALL_INR,
+    process.env.COST_PER_TMS_WRITE_INR
+  ];
+  process.env.COST_PER_MESSAGE_INR = '0';
+  process.env.COST_PER_MODEL_CALL_INR = '0';
+  process.env.COST_PER_TMS_WRITE_INR = '1';
+  const existingCosts = store.loadConversationCosts();
+  const before = metrics.operationalCostMetrics(
+    [...agent.conversations.values()],
+    existingCosts
+  ).total_cost_inr;
   const { conversation_id } = await startTestNdr(createNdr());
   const conversation = agent.conversations.get(conversation_id);
   const offset = [1, 2, 0].find(day => agent.deliveryDate(day) !== null);
@@ -256,6 +333,56 @@ test('retries a lost reattempt response with one idempotent write', async () => 
   assert.equal(reattempts.length, 1);
   assert.equal(writeAttempts.get(reattempts[0].key), 2);
   assert.equal(conversation.state, 'done');
+  assert.equal(costsFor(conversation).tms_writes, 1);
+  store.recordTmsWrite(conversation.id, reattempts[0].key);
+  assert.equal(costsFor(conversation).tms_writes, 1);
+  assert.equal(metrics.operationalCostMetrics(
+    [...agent.conversations.values()],
+    store.loadConversationCosts()
+  ).total_cost_inr - before, 1);
+  for (const [key, value] of [
+    ['COST_PER_MESSAGE_INR', previousRates[0]],
+    ['COST_PER_MODEL_CALL_INR', previousRates[1]],
+    ['COST_PER_TMS_WRITE_INR', previousRates[2]]
+  ]) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+test('does not count a failed TMS write as a cost or successful write', async () => {
+  const previousRates = [
+    process.env.COST_PER_MESSAGE_INR,
+    process.env.COST_PER_MODEL_CALL_INR,
+    process.env.COST_PER_TMS_WRITE_INR
+  ];
+  process.env.COST_PER_MESSAGE_INR = '0';
+  process.env.COST_PER_MODEL_CALL_INR = '0';
+  process.env.COST_PER_TMS_WRITE_INR = '1';
+  const { conversation_id } = await startTestNdr(createNdr());
+  const conversation = agent.conversations.get(conversation_id);
+  const offset = [1, 2, 0].find(day => agent.deliveryDate(day) !== null);
+  await agent.receive(conversation, `${['today', 'tomorrow', 'day after tomorrow'][offset]} morning`);
+  const before = metrics.operationalCostMetrics(
+    [...agent.conversations.values()],
+    store.loadConversationCosts()
+  ).total_cost_inr;
+  failNextWrite = true;
+  await agent.receive(conversation, 'yes');
+  assert.equal(conversation.state, 'handoff');
+  assert.equal(costsFor(conversation).tms_writes, 0);
+  assert.equal(metrics.operationalCostMetrics(
+    [...agent.conversations.values()],
+    store.loadConversationCosts()
+  ).total_cost_inr, before);
+  for (const [key, value] of [
+    ['COST_PER_MESSAGE_INR', previousRates[0]],
+    ['COST_PER_MODEL_CALL_INR', previousRates[1]],
+    ['COST_PER_TMS_WRITE_INR', previousRates[2]]
+  ]) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
 });
 
 test('rejects a Sunday reattempt date', () => {
@@ -534,6 +661,8 @@ test('STOP cascades to other shipments in customer scope', async () => {
     assert.equal(current.timer, null);
     assert.equal(other.state, 'optout');
     assert.equal(other.timer, null);
+    assert.equal(costsFor(current).tms_writes, 1);
+    assert.equal(costsFor(other).tms_writes, 1);
     assert.deepEqual(optOutWrites.slice(beforeWrites).map(write => write.awb).sort(), [
       ndr.awb, otherNdr.awb
     ].sort());

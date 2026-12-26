@@ -67,6 +67,18 @@ test('production server serves pages and JSON API 404 without evaluation hooks',
     assert.equal(ops.status, 200);
     assert.match(await ops.text(), /Dellivery ops console/);
 
+    const metrics = await fetch(`${origin}/api/ops/metrics`);
+    assert.equal(metrics.status, 200);
+    const metricValues = await metrics.json();
+    assert.equal(metricValues.total_cost_inr, 0);
+    assert.equal(metricValues.rescued, 0);
+    assert.equal(metricValues.cost_per_rescued_inr, null);
+    assert.deepEqual(metricValues.cost_breakdown_inr, {
+      outbound_messages_inr: 0,
+      model_calls_inr: 0,
+      tms_writes_inr: 0
+    });
+
     const unknownApi = await fetch(`${origin}/api/not-a-route`);
     assert.equal(unknownApi.status, 404);
     assert.match(unknownApi.headers.get('content-type'), /^application\/json/);

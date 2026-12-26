@@ -38,12 +38,42 @@ npm run eval -- sample_conversations.jsonl
 | `OPTOUT_SCOPE` | `shipment` | `shipment` or `customer` STOP scope |
 | `REMINDER_MS` | `1800000` | Delay before a reminder |
 | `POLL_INTERVAL_MS` | `60000` | Delay between TMS intake polls |
+| `COST_PER_MESSAGE_INR` | `0.35` | Estimated cost per outbound chat message |
+| `COST_PER_MODEL_CALL_INR` | `0` | Cost per model call |
+| `COST_PER_TMS_WRITE_INR` | `0` | Cost per successful TMS business write |
+| `RTO_COST_INR` | `175` | Estimated RTO cost used for avoided-cost reporting |
 | `NODE_VERSION` | — | Render runtime version; set to `20` in Render configuration |
 | `VITE_API_TARGET` | `http://127.0.0.1:3000` | Vite development proxy target |
 
 The SQLite database uses WAL mode. Conversations, messages, timeline events,
 hashed opt-outs and TMS idempotency keys are reloaded or retained in the
 database across restarts.
+
+## Evaluation
+
+`npm run eval -- sample_conversations.jsonl` evaluates 300 samples and prints
+the total cost, rescued count, and cost per rescued shipment in this form:
+
+```text
+Cost (300 samples): total ₹x.xx; rescued n; cost per rescued shipment ₹x.xx
+```
+
+The cost estimate is calculated as:
+
+```text
+outbound_messages * COST_PER_MESSAGE_INR
++ model_calls * COST_PER_MODEL_CALL_INR
++ tms_writes * COST_PER_TMS_WRITE_INR
+```
+
+Outbound messages include agent and human replies and reminders. Model calls
+are counted per conversation; there are none today because replies use fixed
+templates. The per-message amount is an estimate. TMS writes count once per
+successful reattempt, address, payment-mode, RTO, or opt-out write-back.
+Retries and idempotent replays, failed writes, reads, polling, and pincode
+lookups do not count. `RTO_COST_INR` (default ₹175, the midpoint of the
+brief's ₹150–₹200 range) is used only for the separately labelled estimated
+RTO cost avoided: rescued shipments multiplied by that amount.
 
 ## Deploy on Render
 

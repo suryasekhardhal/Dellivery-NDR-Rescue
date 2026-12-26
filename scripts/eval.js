@@ -85,9 +85,12 @@ process.env.TMS_URL = `http://127.0.0.1:${fakeTms.address().port}`;
 process.env.REMINDER_MS = '10';
 const { conversations, start, receive } = await import('../src/agent.js');
 const { say } = await import('../src/text.js');
+const { loadConversationCosts } = await import('../src/store.js');
+const { operationalCostMetrics } = await import('../src/metrics.js');
 const results = new Map();
 const sleep = ms => new Promise(resolveSleep => setTimeout(resolveSleep, ms));
 const evaluationTime = Date.parse('2025-01-06T12:00:00+05:30');
+let evaluationMetrics;
 
 function dayOffset(date, startAt) {
   const start = new Date(startAt + 5.5 * 60 * 60 * 1000);
@@ -171,7 +174,12 @@ try {
       id = startResult.conversation_id;
       const conversation = conversations.get(id);
       for (const text of row.customer_turns) await receive(conversation, text, evaluationTime);
-      if (row.gold.action === 'no_reply') await sleep(30);
+      if (row.gold.action === 'no_reply') {
+        const reminderDeadline = Date.now() + 1_000;
+        while (conversation.state !== 'handoff' && Date.now() < reminderDeadline) {
+          await sleep(5);
+        }
+      }
       clearTimeout(conversation.timer);
       const writes = writesByNdr.get(row.conversation_id) || [];
       const result = judge(row, conversation, writes, startedAt);
@@ -185,6 +193,10 @@ try {
       if (id) clearTimeout(conversations.get(id)?.timer);
     }
   }
+  evaluationMetrics = operationalCostMetrics(
+    [...conversations.values()],
+    loadConversationCosts()
+  );
 } finally {
   const { db } = await import('../src/store.js');
   db.close();
@@ -202,6 +214,20 @@ for (const [action, outcomes] of [...results].sort(([a], [b]) => a.localeCompare
   console.log(`${action}: ${actionCorrect}/${outcomes.length} (${(actionCorrect / outcomes.length * 100).toFixed(1)}%)`);
 }
 console.log(`Overall: ${correct}/${total} (${(correct / total * 100).toFixed(1)}%)`);
+const money = amount => amount == null ? '–' : `₹${amount.toFixed(2)}`;
+console.log(
+  `Cost (300 samples): total ${money(evaluationMetrics.total_cost_inr)}; `
+  + `rescued ${evaluationMetrics.rescued}; `
+  + `cost per rescued shipment ${money(evaluationMetrics.cost_per_rescued_inr)}`
+);
+console.log(
+  `Cost breakdown: outbound_messages ${evaluationMetrics.outbound_messages} `
+  + `(${money(evaluationMetrics.cost_breakdown_inr.outbound_messages_inr)}), `
+  + `model_calls ${evaluationMetrics.model_calls} `
+  + `(${money(evaluationMetrics.cost_breakdown_inr.model_calls_inr)}), `
+  + `tms_writes ${evaluationMetrics.tms_writes} `
+  + `(${money(evaluationMetrics.cost_breakdown_inr.tms_writes_inr)})`
+);
 console.log(`Fake TMS: ${serverErrors} random 500s, ${lostResponses} lost write responses`);
 const failures = [...results.values()].flat().filter(outcome => !outcome.correct);
 console.log(`Failures (${failures.length}):`);

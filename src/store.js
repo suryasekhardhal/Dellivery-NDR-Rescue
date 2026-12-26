@@ -22,6 +22,12 @@ db.exec(`
     data_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS conversation_costs (
+    conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    outbound_messages INTEGER NOT NULL DEFAULT 0,
+    model_calls INTEGER NOT NULL DEFAULT 0,
+    tms_writes INTEGER NOT NULL DEFAULT 0
+  );
   CREATE TABLE IF NOT EXISTS timeline_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -70,6 +76,31 @@ const insertIdempotencyKey = db.prepare(`
   VALUES (@key, @ndr_id, @action, @body_json, 'pending', @now, @now)
   ON CONFLICT(key) DO NOTHING
 `);
+const insertConversationCosts = db.prepare(`
+  INSERT OR IGNORE INTO conversation_costs (conversation_id)
+  VALUES (?)
+`);
+
+for (const row of db.prepare(`
+  SELECT c.id, c.data_json,
+    (SELECT COUNT(*) FROM idempotency_keys k
+      WHERE k.ndr_id = c.ndr_id AND k.status = 'succeeded'
+      AND k.action IN ('reattempt', 'address', 'payment-mode', 'rto', 'opt-out'))
+      AS successful_writes
+  FROM conversations c
+`).all()) {
+  const data = JSON.parse(row.data_json);
+  insertConversationCosts.run(row.id);
+  db.prepare(`
+    UPDATE conversation_costs
+    SET outbound_messages = ?, tms_writes = ?
+    WHERE conversation_id = ? AND outbound_messages = 0 AND model_calls = 0 AND tms_writes = 0
+  `).run(
+    (data.messages || []).filter(message => ['agent', 'human'].includes(message.from)).length,
+    row.successful_writes,
+    row.id
+  );
+}
 
 export function saveConversation(id, ndrId, data) {
   insertConversation.run({
@@ -78,6 +109,61 @@ export function saveConversation(id, ndrId, data) {
     data_json: JSON.stringify(data),
     updated_at: new Date().toISOString()
   });
+  insertConversationCosts.run(id);
+}
+
+export function recordOutboundMessage(conversationId) {
+  const result = db.prepare(`
+    UPDATE conversation_costs SET outbound_messages = outbound_messages + 1
+    WHERE conversation_id = ?
+  `).run(conversationId);
+  if (result.changes !== 1) {
+    throw new Error(`Missing cost counters for conversation ${conversationId}`);
+  }
+}
+
+export function recordModelCall(conversationId) {
+  const result = db.prepare(`
+    UPDATE conversation_costs SET model_calls = model_calls + 1
+    WHERE conversation_id = ?
+  `).run(conversationId);
+  if (result.changes !== 1) {
+    throw new Error(`Missing cost counters for conversation ${conversationId}`);
+  }
+}
+
+const markTmsWriteSucceeded = db.prepare(`
+  UPDATE idempotency_keys SET status = 'succeeded', updated_at = ?
+  WHERE key = ? AND status != 'succeeded'
+`);
+const getIdempotencyStatus = db.prepare('SELECT status FROM idempotency_keys WHERE key = ?');
+const incrementTmsWrites = db.prepare(`
+  UPDATE conversation_costs SET tms_writes = tms_writes + 1
+  WHERE conversation_id = ?
+`);
+const recordSuccessfulTmsWrite = db.transaction((conversationId, key) => {
+  const update = markTmsWriteSucceeded.run(new Date().toISOString(), key);
+  if (update.changes === 1) {
+    const increment = incrementTmsWrites.run(conversationId);
+    if (increment.changes !== 1) {
+      throw new Error(`Missing cost counters for conversation ${conversationId}`);
+    }
+    return;
+  }
+  if (getIdempotencyStatus.get(key)?.status !== 'succeeded') {
+    throw new Error(`Missing idempotency record for TMS write ${key}`);
+  }
+});
+
+export function recordTmsWrite(conversationId, key) {
+  recordSuccessfulTmsWrite(conversationId, key);
+}
+
+export function loadConversationCosts() {
+  return db.prepare(`
+    SELECT conversation_id, outbound_messages, model_calls, tms_writes
+    FROM conversation_costs
+  `).all();
 }
 
 export function appendTimelineEvent(conversationId, event) {

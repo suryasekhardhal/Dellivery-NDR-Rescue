@@ -234,6 +234,22 @@ export default function OpsApp() {
                 : `${Math.round(metrics.average_time_to_resolve_ms / 60_000)} min`}
             </strong>
           </article>
+          <article>
+            <span>Cost per rescue</span>
+            <strong>
+              {metrics?.cost_per_rescued_inr == null
+                ? '–'
+                : `₹${metrics.cost_per_rescued_inr.toFixed(2)}`}
+            </strong>
+          </article>
+          <article>
+            <span>RTO cost avoided (est.)</span>
+            <strong>
+              {metrics?.rto_cost_avoided_inr == null
+                ? '–'
+                : `₹${metrics.rto_cost_avoided_inr.toFixed(2)}`}
+            </strong>
+          </article>
         </section>
         <section className="workbench">
           <aside className="inbox">

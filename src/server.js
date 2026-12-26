@@ -7,8 +7,9 @@ import {
 import { startPolling } from './intake.js';
 import { logError } from './safety.js';
 import { TMS } from './tms.js';
-import { getLastIdempotencyWrite } from './store.js';
+import { getLastIdempotencyWrite, loadConversationCosts } from './store.js';
 import { needsAttention } from './ops.js';
+import { operationalCostMetrics } from './metrics.js';
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json());
@@ -118,13 +119,15 @@ app.get('/api/ops/metrics', (req, res) => {
     ['done', 'closed', 'optout'].includes(c.state)
   ).length;
   const times = contactedConversations.map(resolutionTime).filter(time => time !== null);
+  const costs = operationalCostMetrics(all, loadConversationCosts());
   res.json({
     contacted,
     resolved,
-    rescued_percent: contacted ? Math.round((resolved / contacted) * 10000) / 100 : 0,
+    rescued_percent: contacted ? Math.round((costs.rescued / contacted) * 10000) / 100 : 0,
     average_time_to_resolve_ms: times.length
       ? Math.round(times.reduce((sum, time) => sum + time, 0) / times.length)
-      : null
+      : null,
+    ...costs
   });
 });
 if (process.env.EVAL_HOOKS === '1') {

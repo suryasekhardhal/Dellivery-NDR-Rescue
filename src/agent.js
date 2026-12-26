@@ -7,7 +7,8 @@ import {
 import { say, formatSchedule } from './text.js';
 import {
   appendTimelineEvent, loadConversations, loadOptOutHashes, saveConversation,
-  findConversationIdByNdrId, saveIdempotencyKey, saveOptOutHash, updateIdempotencyStatus
+  findConversationIdByNdrId, recordOutboundMessage, recordTmsWrite, saveIdempotencyKey,
+  saveOptOutHash, updateIdempotencyStatus
 } from './store.js';
 import { safeErrorSummary, sanitizeLogData } from './safety.js';
 
@@ -85,6 +86,7 @@ function send(c, ...texts) {
   texts.forEach(text => {
     c.messages.push({ from: 'agent', text });
     c.messageTimestamps.push(new Date().toISOString());
+    recordOutboundMessage(c.id);
   });
   return texts.map(text => ({ text }));
 }
@@ -243,11 +245,12 @@ async function writeTmsOptOut(c) {
   saveIdempotencyKey(key, c.ndr.ndr_id, action, body);
   try {
     await c.tms.write(c.ndr, action, body);
-    updateIdempotencyStatus(key, 'succeeded');
   } catch (error) {
     updateIdempotencyStatus(key, 'failed');
     log(c, 'optout_write_failed', { error: safeErrorSummary(error) });
+    return;
   }
+  recordTmsWrite(c.id, key);
 }
 
 async function optOut(c) {
@@ -348,14 +351,14 @@ async function commit(c, action, body, state = 'done') {
   saveIdempotencyKey(key, c.ndr.ndr_id, action, body);
   try {
     await c.tms.write(c.ndr, action, body);
-    updateIdempotencyStatus(key, 'succeeded');
-    c.state = state; log(c, 'write', { action });
-    return say(c.lang, state === 'optout' ? 'optout' : 'done');
   } catch (e) {
     updateIdempotencyStatus(key, 'failed');
     c.state = 'handoff'; log(c, 'write_failed', { action, error: safeErrorSummary(e) });
     return say(c.lang, 'team');
   }
+  recordTmsWrite(c.id, key);
+  c.state = state; log(c, 'write', { action });
+  return say(c.lang, state === 'optout' ? 'optout' : 'done');
 }
 function propose(c, action, body, summary) {
   c.pending = { action, body, summary };
@@ -602,6 +605,7 @@ export function humanReply(c, text) {
   const message = { from: 'human', text };
   c.messages.push(message);
   c.messageTimestamps.push(new Date().toISOString());
+  recordOutboundMessage(c.id);
   log(c, 'human_reply');
   persist(c);
   return message;

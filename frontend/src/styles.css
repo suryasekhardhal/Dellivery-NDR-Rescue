@@ -65,9 +65,10 @@ h1, h2, h3 { font-family: var(--head); font-weight: 700; letter-spacing: -.01em;
 .page-heading { display: flex; align-items: end; justify-content: space-between; margin-bottom: 20px; }
 .page-heading h1 { margin: 0; font-size: 34px; line-height: 1.1; }
 .refresh-label { color: var(--muted); font: 400 11px var(--mono); }
-.metrics { display: grid; grid-template-columns: repeat(4, 1fr); margin-bottom: 20px; border: 1px solid var(--ink); background: var(--card); }
-.metrics article { display: grid; gap: 6px; padding: 16px 20px; border-right: 1px solid var(--ink); }
-.metrics article:last-child { border-right: 0; }
+.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 20px; border: 1px solid var(--ink); background: var(--card); }
+.metrics article { display: grid; gap: 6px; padding: 16px 20px; border-right: 1px solid var(--ink); border-bottom: 1px solid var(--ink); }
+.metrics article:nth-child(3n) { border-right: 0; }
+.metrics article:nth-last-child(-n+3) { border-bottom: 0; }
 .metrics article span { color: var(--muted); font: 500 11px var(--mono); letter-spacing: .1em; text-transform: uppercase; }
 .metrics article strong { font: 600 30px var(--mono); font-variant-numeric: tabular-nums; }
 .workbench { display: grid; min-height: 580px; grid-template-columns: 360px minmax(0, 1fr); border: 1px solid var(--ink); background: var(--card); }
@@ -129,8 +130,11 @@ h1, h2, h3 { font-family: var(--head); font-weight: 700; letter-spacing: -.01em;
   .ops-main { padding: 22px 12px 34px; }
   .ops-topbar { padding: 0 14px; }
   .metrics { grid-template-columns: repeat(2, 1fr); }
-  .metrics article:nth-child(2) { border-right: 0; }
-  .metrics article:nth-child(-n+2) { border-bottom: 1px solid var(--ink); }
+  .metrics article { padding: 12px 10px; }
+  .metrics article strong { font-size: clamp(18px, 6vw, 30px); }
+  .metrics article:nth-child(3n) { border-right: 1px solid var(--ink); }
+  .metrics article:nth-child(2n) { border-right: 0; }
+  .metrics article:nth-last-child(-n+2) { border-bottom: 0; }
   .workbench { grid-template-columns: 1fr; }
   .inbox { max-height: 320px; border-right: 0; border-bottom: 1px solid var(--ink); }
   .conversation-view { min-height: 430px; padding: 16px 12px; }
