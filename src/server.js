@@ -10,6 +10,7 @@ import { TMS } from './tms.js';
 import { getLastIdempotencyWrite, loadConversationCosts } from './store.js';
 import { needsAttention } from './ops.js';
 import { operationalCostMetrics } from './metrics.js';
+import { brandConfigs, getBrandConfig } from './brands.js';
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json());
@@ -25,6 +26,8 @@ const conversationSummary = c => {
     id: c.id,
     awb: c.ndr.awb,
     ndr_id: c.ndr.ndr_id,
+    brand: c.ndr.brand,
+    allowed_actions: getBrandConfig(c.ndr.brand).allowed_actions,
     reason: c.ndr.reason_code,
     language: c.lang,
     status: c.state,
@@ -69,6 +72,9 @@ app.get('/api/ops/conversations/:id', (req, res) => {
     messages: c.messages,
     timeline: c.timeline
   });
+});
+app.get('/api/ops/brands', (req, res) => {
+  res.json(brandConfigs);
 });
 app.get('/api/ops/shipments/:awb/timeline', (req, res) => {
   const items = [...conversations.values()]

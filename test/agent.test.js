@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -8,6 +8,7 @@ import { formatSchedule, say } from '../src/text.js';
 import { is, language, when } from '../src/nlu.js';
 import { maskSensitiveText, sanitizeLogData } from '../src/safety.js';
 import { needsAttention } from '../src/ops.js';
+import { brandConfigs, getBrandConfig, loadBrandConfig } from '../src/brands.js';
 
 let agent;
 let db;
@@ -189,6 +190,87 @@ test('creates a sandbox NDR with the selected reason and language', async () => 
   });
 });
 
+test('a brand without prepaid hands off without a TMS write', async () => {
+  const { conversation_id } = await startTestNdr(createNdr({ brand: 'wAkEfIt' }));
+  const conversation = agent.conversations.get(conversation_id);
+  const writesBefore = writes.length;
+
+  const reply = await agent.receive(conversation, 'I want to pay online');
+
+  assert.equal(reply[0].text, "I can't arrange that here; our team will contact you.");
+  assert.equal(conversation.state, 'handoff');
+  assert.equal(writes.length, writesBefore);
+  assert.equal(conversation.timeline.at(-2).type, 'handoff');
+  assert.equal(conversation.timeline.at(-2).action, 'prepaid');
+});
+
+test('an English-only brand keeps Hindi customer messages in English', async () => {
+  const { conversation_id } = await startTestNdr(createNdr({
+    brand: 'Urban Ladder',
+    reason_code: 'ADDRESS_ISSUE',
+    customer: { name: 'Test Customer', phone: '+919999999997', preferred_language: 'hi' }
+  }));
+  const conversation = agent.conversations.get(conversation_id);
+
+  assert.equal(conversation.lang, 'en');
+  const reply = await agent.receive(conversation, 'मुझे डिलीवरी चाहिए');
+
+  assert.equal(conversation.lang, 'en');
+  assert.doesNotMatch(reply[0].text, /[\u0900-\u097f]/u);
+});
+
+test('formal brands use formal opening, confirmation, and closing templates', async () => {
+  const ndr = createNdr({
+    brand: 'fAbInDiA',
+    customer: { name: 'Test Customer', phone: '+919999999999', preferred_language: 'en' }
+  });
+  const { conversation_id } = await startTestNdr(ndr, dec23);
+  const conversation = agent.conversations.get(conversation_id);
+  assert.match(conversation.messages[0].text, /^Greetings\. This is FabIndia Support/);
+
+  const confirmation = await agent.receive(conversation, 'tomorrow morning', dec23);
+  assert.match(confirmation[0].text, /^Please confirm:/);
+  const completed = await agent.receive(conversation, 'yes', dec23);
+  assert.equal(completed[0].text, 'The update has been completed.');
+});
+
+test('unknown brands use the default configuration', async () => {
+  assert.equal(getBrandConfig('unknown retailer'), brandConfigs.default);
+  const { conversation_id } = await startTestNdr(createNdr({
+    brand: 'Unknown Retailer',
+    customer: { name: 'Test Customer', phone: '+919999999998', preferred_language: 'hi' }
+  }));
+  const conversation = agent.conversations.get(conversation_id);
+  assert.equal(conversation.lang, 'hi');
+  assert.match(conversation.messages[0].text, /^नमस्ते, आपके Unknown Retailer ऑर्डर के बारे में Dellivery से/u);
+});
+
+test('STOP remains available for every configured brand', async () => {
+  for (const brand of Object.keys(brandConfigs)) {
+    const { conversation_id } = await startTestNdr(createNdr({ brand }));
+    const conversation = agent.conversations.get(conversation_id);
+    const reply = await agent.receive(conversation, 'STOP');
+    assert.equal(conversation.state, 'optout', brand);
+    assert.equal(reply.length, 1, brand);
+    assert.ok(optOutWrites.some(write => write.awb === conversation.ndr.awb), brand);
+  }
+});
+
+test('invalid brand config reports unknown fields clearly', () => {
+  const invalidConfig = join(directory, 'invalid-brands.json');
+  writeFileSync(invalidConfig, JSON.stringify({
+    default: {
+      languages: ['en'],
+      allowed_actions: ['reattempt'],
+      tone: 'friendly',
+      greeting_name: 'Dellivery',
+      max_reminders: 1,
+      unexpected: true
+    }
+  }));
+  assert.throws(() => loadBrandConfig(invalidConfig), /"default" has unknown field "unexpected"/);
+});
+
 test('exposes chat history with timestamps and only public message fields', async () => {
   const { conversation_id } = await startTestNdr(createNdr({ reason_code: 'ADDRESS_ISSUE' }));
   const conversation = agent.conversations.get(conversation_id);
@@ -322,6 +404,7 @@ test('retries a lost reattempt response with one idempotent write', async () => 
     [...agent.conversations.values()],
     existingCosts
   ).total_cost_inr;
+  const writeStart = writes.length;
   const { conversation_id } = await startTestNdr(createNdr());
   const conversation = agent.conversations.get(conversation_id);
   const offset = [1, 2, 0].find(day => agent.deliveryDate(day) !== null);
@@ -329,7 +412,7 @@ test('retries a lost reattempt response with one idempotent write', async () => 
   await agent.receive(conversation, `${dayText} morning`);
   loseNextWrite = true;
   await agent.receive(conversation, 'yes');
-  const reattempts = writes.filter(write => write.action === 'reattempt');
+  const reattempts = writes.slice(writeStart).filter(write => write.action === 'reattempt');
   assert.equal(reattempts.length, 1);
   assert.equal(writeAttempts.get(reattempts[0].key), 2);
   assert.equal(conversation.state, 'done');

@@ -87,6 +87,11 @@ function ConversationDetail({ conversation, onTakeover, onHandback, onReply }) {
         </div>
       </header>
       <section className="detail-facts" aria-label="Conversation details">
+        <p><strong>Brand</strong><span>{conversation.brand || 'Unknown'}</span></p>
+        <p>
+          <strong>Allowed actions</strong>
+          <span>{conversation.allowed_actions?.join(', ') || 'None'} · STOP always allowed</span>
+        </p>
         <p><strong>Misses</strong><span>{conversation.misses}</span></p>
         <p><strong>Pending proposal</strong><span>{conversation.pending_proposal || 'None'}</span></p>
         <p>

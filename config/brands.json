@@ -1,0 +1,30 @@
+{
+  "default": {
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "allowed_actions": ["reattempt", "address", "prepaid", "rto"],
+    "tone": "friendly",
+    "greeting_name": "Dellivery",
+    "max_reminders": 1
+  },
+  "Wakefit": {
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "allowed_actions": ["reattempt", "address", "rto"],
+    "tone": "friendly",
+    "greeting_name": "Wakefit Support",
+    "max_reminders": 1
+  },
+  "Urban Ladder": {
+    "languages": ["en"],
+    "allowed_actions": ["reattempt", "address", "prepaid", "rto"],
+    "tone": "friendly",
+    "greeting_name": "Urban Ladder Support",
+    "max_reminders": 1
+  },
+  "FabIndia": {
+    "languages": ["en", "hinglish", "hi", "ta"],
+    "allowed_actions": ["reattempt", "address", "prepaid", "rto"],
+    "tone": "formal",
+    "greeting_name": "FabIndia Support",
+    "max_reminders": 1
+  }
+}

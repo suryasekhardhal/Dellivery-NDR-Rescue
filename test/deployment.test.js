@@ -67,6 +67,12 @@ test('production server serves pages and JSON API 404 without evaluation hooks',
     assert.equal(ops.status, 200);
     assert.match(await ops.text(), /Dellivery ops console/);
 
+    const brands = await fetch(`${origin}/api/ops/brands`);
+    assert.equal(brands.status, 200);
+    const brandConfig = await brands.json();
+    assert.deepEqual(brandConfig.default.languages, ['en', 'hinglish', 'hi', 'ta']);
+    assert.deepEqual(brandConfig.Wakefit.allowed_actions, ['reattempt', 'address', 'rto']);
+
     const metrics = await fetch(`${origin}/api/ops/metrics`);
     assert.equal(metrics.status, 200);
     const metricValues = await metrics.json();

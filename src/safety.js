@@ -2,13 +2,13 @@ const sensitiveFields = /address|landmark|line1|phone|pin|text|message|utterance
 const phonePattern = /(?<!\d)\+?\d(?:[\s().-]*\d){9,14}(?!\d)/g;
 const pincodePattern = /(?<!\d)\d{5,7}(?!\d)/g;
 const safeValues = {
-  action: /^(reattempt|address|payment-mode|rto|opt-out)$/,
+  action: /^(reattempt|address|payment-mode|prepaid|rto|opt-out)$/,
   error: /^(TMS status \d{3}|request timed out|request failed)$/,
-  proposed: /^(reattempt|address|payment-mode|rto|opt-out)$/,
+  proposed: /^(reattempt|address|payment-mode|prepaid|rto|opt-out)$/,
   reason: /^[A-Z_]{1,64}$/,
   state: /^(open|human|done|optout|handoff|closed|queued)$/,
   trigger: /^(customer STOP|TMS shipment opted_out|customer opt-out record|opted out via [A-Za-z0-9._-]{1,128})$/,
-  why: /^no reply$/
+  why: /^(no reply|brand action not allowed)$/
 };
 
 export function maskSensitiveText(value) {

@@ -103,7 +103,7 @@ h1, h2, h3 { font-family: var(--head); font-weight: 700; letter-spacing: -.01em;
 .detail-heading .eyebrow { margin-bottom: 4px; }
 .detail-actions { display: flex; align-items: center; gap: 10px; }
 .detail-actions a { text-decoration: none; }
-.detail-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.detail-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .detail-facts p { display: grid; gap: 4px; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .detail-facts strong { color: var(--muted); font: 500 10px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
 .secondary-button { height: 34px; padding: 0 12px; border: 1px solid var(--ink); border-radius: 3px; background: #fff; color: var(--ink); font-size: 13px; font-weight: 700; }

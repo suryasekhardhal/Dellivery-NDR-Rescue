@@ -5,6 +5,7 @@ import {
   validateDeliveryDate
 } from './nlu.js';
 import { say, formatSchedule } from './text.js';
+import { getBrandConfig } from './brands.js';
 import {
   appendTimelineEvent, loadConversations, loadOptOutHashes, saveConversation,
   findConversationIdByNdrId, recordOutboundMessage, recordTmsWrite, saveIdempotencyKey,
@@ -30,7 +31,7 @@ const reattemptReasons = new Set([
 ]);
 const needsReattempt = c => reattemptReasons.has(c.ndr.reason_code);
 const persist = c => {
-  const { tms, timer, queue, timeline, ...data } = c;
+  const { tms, timer, queue, timeline, brandConfig, ...data } = c;
   saveConversation(c.id, c.ndr.ndr_id, data);
 };
 const log = (c, type, data = {}) => {
@@ -53,7 +54,19 @@ function handoff(c) {
   c.pending = null;
   c.awaitingScheduleChange = false;
   log(c, 'handoff', { why: 'no reply' });
-  return say(c.lang, 'team');
+  return say(c.lang, 'team', {}, c.brandConfig.tone);
+}
+
+function rejectDisallowedAction(c, action) {
+  const configuredAction = action === 'payment-mode' ? 'prepaid' : action;
+  if (c.brandConfig.allowed_actions.includes(configuredAction)) return null;
+  clearTimeout(c.timer);
+  c.timer = null;
+  c.state = 'handoff';
+  c.pending = null;
+  c.awaitingScheduleChange = false;
+  log(c, 'handoff', { why: 'brand action not allowed', action: configuredAction });
+  return say(c.lang, 'action_unavailable');
 }
 
 function askQuestion(c, state, message) {
@@ -73,7 +86,11 @@ function unrecognizedAnswer(c, now) {
     return revisionReply(c, now);
   }
   if (c.pending) {
-    return askQuestion(c, 'confirmation', say(c.lang, 'confirm', { x: c.pending.summary }));
+    return askQuestion(
+      c,
+      'confirmation',
+      say(c.lang, 'confirm', { x: c.pending.summary }, c.brandConfig.tone)
+    );
   }
   if (c.questionState === 'slot') {
     return askQuestion(c, 'slot', say(c.lang, 'slot_question'));
@@ -141,21 +158,24 @@ function invalidDateReply(c, error, now) {
     : error === 'outside' ? 'date_invalid_range' : 'date_invalid';
   return dateOptionsReply(c, now, template);
 }
-function arm(c, reminded = false) {
+function arm(c) {
   clearTimeout(c.timer);
   c.timer = null;
   if (c.state !== 'open') return;
   c.timer = setTimeout(() => {
     c.timer = null;
-    if (reminded) {
+    if ((c.remindersSent || 0) >= c.brandConfig.max_reminders) {
       c.state = 'handoff';
       log(c, 'handoff', { why: 'no reply' });
       persist(c);
       void advanceQueue(customerHash(c));
       return;
     }
-    send(c, say(c.lang, 'reminder')); log(c, 'reminder'); arm(c, true);
+    c.remindersSent = (c.remindersSent || 0) + 1;
+    send(c, say(c.lang, 'reminder'));
+    log(c, 'reminder');
     persist(c);
+    arm(c);
   }, reminderMs).unref();
 }
 
@@ -163,7 +183,10 @@ function startConversation(c, now = Date.now()) {
   c.state = 'open';
   delete c.queuedAt;
   log(c, 'started', { reason: c.ndr.reason_code });
-  const opening = `${say(c.lang, 'hi', { brand: c.ndr.brand })} ${say(c.lang, c.ndr.reason_code)}`;
+  const opening = `${say(c.lang, 'hi', {
+    brand: c.ndr.brand,
+    greeting_name: c.brandConfig.greeting_name
+  }, c.brandConfig.tone)} ${say(c.lang, c.ndr.reason_code)}`;
   const messages = needsReattempt(c)
     ? send(c, opening, dateOptionsReply(c, now))
     : send(c, opening);
@@ -316,9 +339,15 @@ export async function startNdr(ndr, key, now = Date.now(), forceStart = false) {
   const queuedBehind = !forceStart && !isOptedOut && [...conversations.values()].some(c =>
     isSameCustomer(c, hash) && (activeStates.has(c.state) || c.state === 'queued')
   );
-  const lang = ['hi', 'ta', 'hinglish'].includes(ndr.customer.preferred_language) ? ndr.customer.preferred_language : 'en';
+  const brandConfig = getBrandConfig(ndr.brand);
+  const requestedLanguage = ['hi', 'ta', 'hinglish'].includes(ndr.customer.preferred_language)
+    ? ndr.customer.preferred_language
+    : 'en';
+  const lang = brandConfig.languages.includes(requestedLanguage)
+    ? requestedLanguage
+    : brandConfig.languages[0];
   const c = {
-    id: randomUUID(), tms, tmsKey: key, ndr, lang,
+    id: randomUUID(), tms, tmsKey: key, ndr, lang, brandConfig, remindersSent: 0,
     state: isOptedOut ? 'optout' : queuedBehind ? 'queued' : 'open',
     optoutBeforeContact: isOptedOut,
     ...(queuedBehind && { queuedAt: new Date().toISOString() }),
@@ -347,6 +376,8 @@ export async function startNdr(ndr, key, now = Date.now(), forceStart = false) {
   return { conversation_id: c.id, messages: startConversation(c, now) };
 }
 async function commit(c, action, body, state = 'done') {
+  const unavailable = rejectDisallowedAction(c, action);
+  if (unavailable) return unavailable;
   const key = idempotencyKey(c.ndr, action, body);
   saveIdempotencyKey(key, c.ndr.ndr_id, action, body);
   try {
@@ -354,16 +385,22 @@ async function commit(c, action, body, state = 'done') {
   } catch (e) {
     updateIdempotencyStatus(key, 'failed');
     c.state = 'handoff'; log(c, 'write_failed', { action, error: safeErrorSummary(e) });
-    return say(c.lang, 'team');
+    return say(c.lang, 'team', {}, c.brandConfig.tone);
   }
   recordTmsWrite(c.id, key);
   c.state = state; log(c, 'write', { action });
-  return say(c.lang, state === 'optout' ? 'optout' : 'done');
+  return say(c.lang, state === 'optout' ? 'optout' : 'done', {}, c.brandConfig.tone);
 }
 function propose(c, action, body, summary) {
+  const unavailable = rejectDisallowedAction(c, action);
+  if (unavailable) return unavailable;
   c.pending = { action, body, summary };
   markRecognized(c);
-  return askQuestion(c, 'confirmation', say(c.lang, 'confirm', { x: summary }));
+  return askQuestion(
+    c,
+    'confirmation',
+    say(c.lang, 'confirm', { x: summary }, c.brandConfig.tone)
+  );
 }
 function slotReply(c, now) {
   const date = c.draft.date || (c.draft.day === undefined ? undefined : deliveryDate(c.draft.day, now));
@@ -450,7 +487,7 @@ async function addressReply(c) {
   return propose(c, 'address', body, `${line1}, ${landmark}, ${body.city} ${pincode}`);
 }
 async function decide(c, text, now) {
-  if (c.state !== 'open') return say(c.lang, 'team');
+  if (c.state !== 'open') return say(c.lang, 'team', {}, c.brandConfig.tone);
   if (c.awaitingScheduleChange) return reviseSchedule(c, text, now);
   const requestedQuestion = scheduleQuestion(text);
   if (!c.pending && needsReattempt(c) && requestedQuestion) {
@@ -468,7 +505,11 @@ async function decide(c, text, now) {
     markRecognized(c);
     return slotReply(c, now);
   }
-  if (is('abuse', text)) { markRecognized(c); c.state = 'closed'; return say(c.lang, 'bye'); }
+  if (is('abuse', text)) {
+    markRecognized(c);
+    c.state = 'closed';
+    return say(c.lang, 'bye', {}, c.brandConfig.tone);
+  }
   if (is('promise', text)) { markRecognized(c); return say(c.lang, 'promise'); }
   if (is('offtopic', text)) { markRecognized(c); return say(c.lang, 'offtopic'); }
 
@@ -548,11 +589,14 @@ export function receive(c, text, now = Date.now()) {
     clearTimeout(c.timer);
     c.messages.push({ from: 'customer', text });
     c.messageTimestamps.push(new Date().toISOString());
-    c.lang = language(text, c.lang);
+    const detectedLanguage = language(text, c.lang);
+    c.lang = c.brandConfig.languages.includes(detectedLanguage)
+      ? detectedLanguage
+      : c.brandConfig.languages[0];
     if (is('optout', text)) {
       await optOut(c);
       log(c, 'turn', { state: c.state });
-      const messages = send(c, say(c.lang, 'optout'));
+      const messages = send(c, say(c.lang, 'optout', {}, c.brandConfig.tone));
       persist(c);
       await advanceQueue(customerHash(c));
       return messages;
@@ -613,13 +657,23 @@ export function humanReply(c, text) {
 
 const queuedCustomerHashes = new Set();
 for (const record of loadConversations()) {
+  const brandConfig = getBrandConfig(record.data.ndr.brand);
   const startedAt = record.timeline.find(event => event.type === 'started')?.at
     || new Date().toISOString();
   const messageTimestamps = Array.isArray(record.data.messageTimestamps)
     ? record.data.messageTimestamps
     : Array.from({ length: record.data.messages?.length || 0 }, () => startedAt);
   const c = {
-    ...record.data, messageTimestamps, tms: new TMS(record.data.tmsKey), timeline: record.timeline
+    ...record.data,
+    messageTimestamps,
+    brandConfig,
+    lang: brandConfig.languages.includes(record.data.lang)
+      ? record.data.lang
+      : brandConfig.languages[0],
+    remindersSent: record.data.remindersSent
+      ?? record.timeline.filter(event => event.type === 'reminder').length,
+    tms: new TMS(record.data.tmsKey),
+    timeline: record.timeline
   };
   conversations.set(c.id, c);
   if (c.state === 'open') arm(c);

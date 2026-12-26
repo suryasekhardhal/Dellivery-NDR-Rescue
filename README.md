@@ -93,6 +93,33 @@ curl -fsS https://YOUR-SERVICE.onrender.com/ops.html
 The health response is `{"ok":true}`. Both frontend entry pages are served from
 `frontend/dist`; all unknown `/api/*` requests return JSON 404 responses.
 
+## Brand configuration
+
+Brand settings are loaded and validated at startup from
+[`config/brands.json`](./config/brands.json). The JSON object is keyed by
+case-insensitive brand names and must include a `default` entry. Each entry
+requires:
+
+```json
+{
+  "languages": ["en", "hinglish", "hi", "ta"],
+  "allowed_actions": ["reattempt", "address", "prepaid", "rto"],
+  "tone": "friendly",
+  "greeting_name": "Dellivery",
+  "max_reminders": 1
+}
+```
+
+Languages must be selected from `en`, `hinglish`, `hi`, and `ta`; actions from
+`reattempt`, `address`, `prepaid`, and `rto`. Tone is `friendly` or `formal`.
+`greeting_name` is the name used in the opening message, and `max_reminders`
+is a non-negative integer. Unknown fields and invalid values stop startup with
+a validation error. A brand without a matching entry uses `default`.
+Disallowed actions are handed to the team without a TMS write; STOP remains
+available for every brand. All customer replies continue to use local fixed
+templates; no LLM is used. The active configuration is available read-only at
+`GET /api/ops/brands`.
+
 ## Application behavior
 
 `OPTOUT_SCOPE=shipment` applies STOP to the current shipment; `customer`
