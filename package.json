@@ -1,1 +1,25 @@
-{"name":"dellivery-ndr","type":"module","engines":{"node":">=20"},"scripts":{"start":"node src/server.js","dev":"npm run dev --prefix frontend","build":"npm install --prefix frontend && npm run build --prefix frontend","preview":"npm run preview --prefix frontend","eval":"node scripts/eval.js","test":"node --test"},"dependencies":{"better-sqlite3":"^11.10.0","express":"^4.21.0","react":"^18.3.1","react-dom":"^18.3.1"},"devDependencies":{"@vitejs/plugin-react":"^4.7.0","vite":"^6.4.6"}}
+{
+    "name": "dellivery-ndr",
+    "type": "module",
+    "engines": {
+        "node": ">=20"
+    },
+    "scripts": {
+        "start": "node src/server.js",
+        "dev": "npm run dev --prefix frontend",
+        "build": "npm install --include=dev --prefix frontend && npm run build --prefix frontend",
+        "preview": "npm run preview --prefix frontend",
+        "eval": "node scripts/eval.js",
+        "test": "node --test"
+    },
+    "dependencies": {
+        "better-sqlite3": "^11.10.0",
+        "express": "^4.21.0",
+        "react": "^18.3.1",
+        "react-dom": "^18.3.1"
+    },
+    "devDependencies": {
+        "@vitejs/plugin-react": "^4.7.0",
+        "vite": "^6.4.6"
+    }
+}
