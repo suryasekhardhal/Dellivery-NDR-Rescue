@@ -49,3 +49,5 @@ Thumbs.db
 .stylelintcache
 .pytest_cache/
 __pycache__/
+github/modernize/
+ndr_events.jsonl
